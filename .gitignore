@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# 本機設定與擷圖暫存區（每張擷圖與 OCR 文字只留本機）
+config.json
+captures/
+local_data/
+logs/
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# --- 敏感檔：金鑰、token、憑證不要進 git ---
+.env
+.env.*
+!.env.example
+.dev.vars
+client_secret*.json
+client_secrets*.json
+token.json
+credentials.json
+auth.json
+*.pem
+*.key
+id_rsa*
+id_ed25519*

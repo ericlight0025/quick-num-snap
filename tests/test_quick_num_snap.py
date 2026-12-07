@@ -1,0 +1,387 @@
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+import queue
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import unittest
+from unittest.mock import patch
+
+from PIL import Image, ImageDraw, ImageFont
+
+from quick_num_snap.annotator import AnnotationSession
+from quick_num_snap.capture_overlay import CaptureOverlay, OcrSaveCoordinator
+from quick_num_snap.config import AppConfig
+from quick_num_snap.history_window import HistoryWindow
+from quick_num_snap.logging_utils import get_logger, setup_logging, shutdown_logging
+from quick_num_snap.ocr_engine import WindowsOcrWorker, join_ocr_words, reconstruct_ocr_lines
+from quick_num_snap.storage import (
+    layers_json_path_for,
+    list_recent_captures,
+    load_capture_layers,
+    raw_image_path_for,
+    save_capture_pair,
+    save_updated_capture_layers,
+    update_capture_text,
+)
+from quick_num_snap.win32_bridge import (
+    MOD_CONTROL,
+    MOD_NOREPEAT,
+    MOD_SHIFT,
+    Win32TrayAndHotkeyHost,
+    parse_hotkey_spec,
+)
+
+
+class TestAnnotatorAndLayers(unittest.TestCase):
+    def test_badge_numbering_gap_fill_and_nudge(self) -> None:
+        session = AnnotationSession(default_scale=1.0)
+        b1 = session.add_badge(50, 50)
+        b2 = session.add_badge(100, 50)
+        b3 = session.add_badge(150, 50)
+        self.assertEqual([b1.text, b2.text, b3.text], ["1", "2", "3"])
+
+        hit = session.hit_test(100, 50)
+        self.assertEqual(hit, 1)
+        session.remove_at(hit)
+        self.assertEqual(session.next_badge_number(), 2)
+
+        b2_new = session.add_badge(105, 55)
+        self.assertEqual(b2_new.text, "2")
+        self.assertEqual(session.next_badge_number(), 4)
+
+        # 方向鍵微調邊界與位移驗證
+        self.assertTrue(session.nudge_at(0, -10.0, 5.0, 300.0, 200.0))
+        self.assertEqual((session.items[0].x, session.items[0].y), (40.0, 55.0))
+
+    def test_multi_digit_label_and_render(self) -> None:
+        session = AnnotationSession(default_scale=1.2)
+        session.add_badge(40, 40)
+        lbl = session.add_number_label("12,500", 160, 80)
+        self.assertIsNotNone(lbl)
+        base = Image.new("RGB", (260, 140), (30, 34, 45))
+        rendered = session.render_onto_image(base)
+        self.assertEqual(rendered.size, (260, 140))
+        self.assertNotEqual(rendered.getpixel((40, 40)), (30, 34, 45))
+        self.assertNotEqual(rendered.getpixel((160, 80)), (30, 34, 45))
+
+
+class TestStorageAndRaceFixes(unittest.TestCase):
+    def test_unannotated_capture_skips_duplicate_raw_png_until_edited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            base_img = Image.new("RGB", (160, 100), (20, 40, 60))
+
+            # 0 個標號時不應寫入多餘的 .raw.png 與 .layers.json
+            cap = save_capture_pair(image=base_img, text="測試文字", temp_dir=temp_dir, layers=[])
+            self.assertTrue(cap.png_path.exists())
+            self.assertTrue(cap.txt_path.exists())
+            self.assertFalse(raw_image_path_for(temp_dir, cap.stem).exists())
+            self.assertFalse(layers_json_path_for(temp_dir, cap.stem).exists())
+
+            # 進入編輯模式加上標號並移動後，才建立 .raw.png 與 .layers.json 並可完整讀回
+            loaded_base, session = load_capture_layers(cap)
+            session.add_badge(30, 35)
+            session.add_number_label("8080", 95, 60)
+            session.nudge_at(0, 12.0, 0.0, 160, 100)
+            save_updated_capture_layers(cap, loaded_base, session)
+
+            self.assertTrue(raw_image_path_for(temp_dir, cap.stem).exists())
+            self.assertTrue(layers_json_path_for(temp_dir, cap.stem).exists())
+
+            _, reloaded = load_capture_layers(cap)
+            self.assertEqual(len(reloaded.items), 2)
+            self.assertEqual(reloaded.items[0].x, 42.0)
+            self.assertEqual(reloaded.items[1].text, "8080")
+
+            # 清空標號後自動回收多餘的底圖與 JSON
+            reloaded.clear_all()
+            save_updated_capture_layers(cap, loaded_base, reloaded)
+            self.assertFalse(raw_image_path_for(temp_dir, cap.stem).exists())
+            self.assertFalse(layers_json_path_for(temp_dir, cap.stem).exists())
+
+    def test_latest_txt_strictly_tracks_newest_capture_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            img = Image.new("RGB", (100, 60), (10, 20, 30))
+
+            cap_old = save_capture_pair(
+                image=img,
+                text="第一張舊圖文字",
+                temp_dir=temp_dir,
+                now=datetime(2026, 12, 8, 0, 10, 0),
+            )
+            cap_new = save_capture_pair(
+                image=img,
+                text="第二張最新圖文字",
+                temp_dir=temp_dir,
+                now=datetime(2026, 12, 8, 0, 20, 0),
+            )
+            self.assertEqual((temp_dir / "latest.txt").read_text(encoding="utf-8"), "第二張最新圖文字")
+
+            # 修改舊圖文字或舊圖延遲完成 OCR，絕不能覆寫 latest.txt
+            update_capture_text(cap_old.txt_path, "舊圖事後修改文字")
+            self.assertEqual(cap_old.txt_path.read_text(encoding="utf-8"), "舊圖事後修改文字")
+            self.assertEqual((temp_dir / "latest.txt").read_text(encoding="utf-8"), "第二張最新圖文字")
+
+            # 修改最新圖文字時，latest.txt 應同步更新
+            update_capture_text(cap_new.txt_path, "最新圖更新後文字")
+            self.assertEqual((temp_dir / "latest.txt").read_text(encoding="utf-8"), "最新圖更新後文字")
+
+    def test_ocr_save_race_during_image_write_never_drops_text(self) -> None:
+        """重現並驗證審查報告第 1 項高風險競態：寫圖片期間 OCR 完成，文字絕不漏存。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            img = Image.new("RGB", (120, 80), (15, 25, 35))
+
+            # 情境 A：儲存先 snapshot 空字串 -> 寫圖期間 OCR 完成 -> bind_saved_path_or_flush 立即補寫
+            coord_a = OcrSaveCoordinator(ocr_enabled=True)
+            initial_a = coord_a.snapshot_for_save("")
+            self.assertEqual(initial_a, "")
+            saved_a = save_capture_pair(image=img, text=initial_a, temp_dir=temp_dir, now=datetime(2026, 12, 8, 1, 0, 0))
+
+            # 模擬在 bind_saved_path_or_flush 之前 OCR 執行緒剛好完成
+            late_path_a = coord_a.on_ocr_completed("寫圖期間完成的競態文字 12345")
+            self.assertIsNone(late_path_a)
+
+            flushed_a, final_a = coord_a.bind_saved_path_or_flush(saved_a.txt_path, saved_a.text, None)
+            self.assertTrue(flushed_a)
+            self.assertEqual(final_a, "寫圖期間完成的競態文字 12345")
+            self.assertEqual(saved_a.txt_path.read_text(encoding="utf-8"), "寫圖期間完成的競態文字 12345")
+
+            # 情境 B：儲存已完成並 bind -> 稍後 OCR 才完成 -> 由 OCR 執行緒立即補寫
+            coord_b = OcrSaveCoordinator(ocr_enabled=True)
+            initial_b = coord_b.snapshot_for_save("")
+            saved_b = save_capture_pair(image=img, text=initial_b, temp_dir=temp_dir, now=datetime(2026, 12, 8, 1, 1, 0))
+            flushed_b, _ = coord_b.bind_saved_path_or_flush(saved_b.txt_path, saved_b.text, None)
+            self.assertFalse(flushed_b)
+
+            late_path_b = coord_b.on_ocr_completed("儲存後才完成的非同步文字 67890")
+            self.assertEqual(late_path_b, saved_b.txt_path)
+            self.assertEqual(saved_b.txt_path.read_text(encoding="utf-8"), "儲存後才完成的非同步文字 67890")
+            self.assertEqual((temp_dir / "latest.txt").read_text(encoding="utf-8"), "儲存後才完成的非同步文字 67890")
+
+
+class TestRenameAndZoom(unittest.TestCase):
+    def test_rename_moves_png_txt_and_layers_together(self) -> None:
+        from quick_num_snap.storage import rename_capture, sanitize_capture_stem
+
+        self.assertEqual(sanitize_capture_stem("  報價單:v2.png "), "報價單_v2")
+        with self.assertRaises(ValueError):
+            sanitize_capture_stem("   ")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            img = Image.new("RGB", (120, 80), (40, 40, 40))
+            cap = save_capture_pair(
+                image=img,
+                text="改名測試",
+                temp_dir=temp_dir,
+                layers=[{"kind": "badge", "text": "1", "x": 20, "y": 20, "scale": 1.0, "badge_num": 1}],
+            )
+            other = save_capture_pair(image=img, text="另一張", temp_dir=temp_dir, custom_stem="已存在")
+            self.assertEqual(other.stem, "已存在")
+
+            renamed = rename_capture(cap, "訂單畫面")
+            self.assertEqual(renamed.stem, "訂單畫面")
+            self.assertTrue(renamed.png_path.exists())
+            self.assertEqual(renamed.txt_path.read_text(encoding="utf-8"), "改名測試")
+            self.assertTrue(raw_image_path_for(temp_dir, "訂單畫面").exists())
+            self.assertTrue(layers_json_path_for(temp_dir, "訂單畫面").exists())
+            self.assertFalse(cap.png_path.exists())
+            self.assertFalse(raw_image_path_for(temp_dir, cap.stem).exists())
+
+            # 改名後仍出現在清單，且圖層可讀回
+            stems = [c.stem for c in list_recent_captures(temp_dir)]
+            self.assertIn("訂單畫面", stems)
+            _, sess = load_capture_layers(renamed)
+            self.assertEqual(len(sess.items), 1)
+
+            # 撞名時拒絕覆蓋
+            with self.assertRaises(FileExistsError):
+                rename_capture(renamed, "已存在")
+
+    def test_editor_wheel_zoom_keeps_cursor_anchor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Image.new("RGB", (400, 300), (60, 60, 60))
+            save_capture_pair(image=img, text="", temp_dir=Path(tmp))
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                hw = HistoryWindow(root=root, config=AppConfig(temp_dir=str(tmp)))
+                hw.win.update()
+                anchor = (hw.editor_canvas.winfo_width() // 2 + 30, hw.editor_canvas.winfo_height() // 2 + 20)
+                before_img_pt = hw._canvas_to_image_coords(*anchor)
+                before_scale = hw._disp_scale
+
+                hw._step_zoom(1, anchor_canvas=anchor)
+                self.assertGreater(hw._disp_scale, before_scale)
+                after_img_pt = hw._canvas_to_image_coords(*anchor)
+                self.assertAlmostEqual(before_img_pt[0], after_img_pt[0], delta=0.6)
+                self.assertAlmostEqual(before_img_pt[1], after_img_pt[1], delta=0.6)
+
+                hw._reset_zoom_fit()
+                self.assertIsNone(hw._zoom_override)
+                self.assertEqual((hw._pan_x, hw._pan_y), (0.0, 0.0))
+                hw.win.destroy()
+            finally:
+                root.destroy()
+
+
+class TestOcrTimeoutAndEngine(unittest.TestCase):
+    def test_hung_ocr_worker_times_out_and_close_never_deadlocks(self) -> None:
+        """驗證審查報告第 2 項高風險問題：子程序卡死時有逾時與 stderr 收集，且 close() 可瞬間強制終止不死鎖。"""
+        hung_script = (
+            "import sys, time; "
+            "sys.stdout.write('{\"status\":\"ready\"}\\n'); sys.stdout.flush(); "
+            "sys.stderr.write('simulated_winrt_hang\\n'); sys.stderr.flush(); "
+            "sys.stdin.readline(); "
+            "time.sleep(60)"
+        )
+        worker = WindowsOcrWorker(
+            request_timeout_sec=0.35,
+            startup_timeout_sec=3.0,
+            worker_cmd_override=[sys.executable, "-u", "-c", hung_script],
+        )
+        img = Image.new("RGB", (80, 40), (0, 0, 0))
+
+        # 1. 單次請求逾時驗證
+        t0 = time.perf_counter()
+        res = worker.recognize_image(img, timeout_sec=0.35)
+        elapsed = time.perf_counter() - t0
+        self.assertFalse(res.ok)
+        self.assertLess(elapsed, 2.5)
+        self.assertIn("逾時", res.error)
+        self.assertIn("simulated_winrt_hang", res.error)
+
+        # 2. 請求阻塞期間呼叫 close() 必須瞬間解鎖，絕不卡住
+        done_evt = threading.Event()
+
+        def _long_req() -> None:
+            worker.recognize_image(img, timeout_sec=30.0)
+            done_evt.set()
+
+        th = threading.Thread(target=_long_req, daemon=True)
+        th.start()
+        time.sleep(0.25)  # 確保執行緒已進入等待子程序 stdout 階段
+
+        t_close = time.perf_counter()
+        worker.close()
+        close_elapsed = time.perf_counter() - t_close
+        self.assertLess(close_elapsed, 1.2)
+        self.assertTrue(done_evt.wait(timeout=1.5))
+
+    def test_join_ocr_words_and_live_windows_ocr(self) -> None:
+        words = [
+            {"t": "訂", "x": 10, "y": 10, "w": 20, "h": 22},
+            {"t": "單", "x": 31, "y": 10, "w": 20, "h": 22},
+            {"t": ":", "x": 52, "y": 10, "w": 6, "h": 22},
+            {"t": "ORD", "x": 66, "y": 10, "w": 42, "h": 22},
+            {"t": "一", "x": 109, "y": 10, "w": 12, "h": 22},
+            {"t": "2026", "x": 122, "y": 10, "w": 45, "h": 22},
+        ]
+        self.assertEqual(join_ocr_words(words), "訂單: ORD-2026")
+
+        num_words = [
+            {"t": "12", "x": 10, "y": 10, "w": 22, "h": 22},
+            {"t": ",", "x": 33, "y": 10, "w": 5, "h": 22},
+            {"t": "500", "x": 39, "y": 10, "w": 32, "h": 22},
+        ]
+        self.assertEqual(reconstruct_ocr_lines([num_words]), "12,500")
+
+        worker = WindowsOcrWorker(upscale_min_height=720)
+        try:
+            img = Image.new("RGB", (500, 130), (20, 24, 33))
+            draw = ImageDraw.Draw(img)
+            font = ImageFont.truetype(r"C:\Windows\Fonts\msjh.ttc", 24)
+            draw.text((20, 20), "測試文字辨識 Port 8080", fill=(245, 248, 255), font=font)
+            draw.text((20, 72), "應付金額 12500 元", fill=(255, 220, 120), font=font)
+            res = worker.recognize_image(img)
+            self.assertTrue(res.ok, msg=res.error)
+            self.assertIn("8080", res.text)
+            self.assertIn("12500", res.text)
+        finally:
+            worker.close()
+
+
+class TestClipboardErrorReportingAndLogging(unittest.TestCase):
+    def test_history_window_reports_clipboard_failure_honestly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            img = Image.new("RGB", (100, 80), (50, 60, 70))
+            save_capture_pair(image=img, text="測試剪貼簿失敗回報", temp_dir=temp_dir)
+
+            cfg = AppConfig(temp_dir=str(temp_dir))
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                hw = HistoryWindow(root=root, config=cfg)
+                with patch("quick_num_snap.history_window.copy_image_to_clipboard", return_value=False):
+                    ok_img = hw._copy_selected_image()
+                    self.assertFalse(ok_img)
+                    self.assertIn("失敗", hw._status_var.get())
+
+                with patch("quick_num_snap.history_window.copy_text_to_clipboard", return_value=False):
+                    ok_txt = hw._copy_selected_text()
+                    self.assertFalse(ok_txt)
+                    self.assertIn("失敗", hw._status_var.get())
+                hw.win.destroy()
+            finally:
+                root.destroy()
+
+    def test_overlay_stays_open_when_enter_clipboard_copy_fails(self) -> None:
+        """驗證圖片建議第 1 項：按 Enter 時若剪貼簿寫入失敗，必須留在編輯畫面並保留標號提示重試。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(temp_dir=str(tmp), ocr_enabled=False)
+            root = tk.Tk()
+            root.withdraw()
+            worker = WindowsOcrWorker()
+            fake_screen = Image.new("RGB", (400, 300), (20, 30, 40))
+            try:
+                with patch("quick_num_snap.capture_overlay.grab_virtual_screen", return_value=(fake_screen, (0, 0, 400, 300))):
+                    overlay = CaptureOverlay(root=root, config=cfg, ocr_worker=worker)
+                    overlay._enter_annotation_phase(20, 20, 220, 180)
+                    overlay.session.add_badge(40, 40)
+
+                    with patch("quick_num_snap.capture_overlay.copy_image_to_clipboard", return_value=False):
+                        overlay._finish_and_save()
+                        # 視窗不能關閉，且標號依然保留，也不應誤寫暫存檔後關窗
+                        self.assertFalse(overlay._closed)
+                        self.assertEqual(len(overlay.session.items), 1)
+                        self.assertIn("重試", overlay._status_var.get())
+
+                    overlay._close_window()
+            finally:
+                worker.close()
+                root.destroy()
+
+    def test_logging_writes_to_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            shutdown_logging()
+            log_path = setup_logging(Path(tmp))
+            try:
+                get_logger("test").warning("unit_test_log_entry_123")
+                for h in get_logger().handlers:
+                    h.flush()
+                self.assertTrue(log_path.exists())
+                self.assertIn("unit_test_log_entry_123", log_path.read_text(encoding="utf-8"))
+            finally:
+                shutdown_logging()
+
+    def test_win32_hotkey_and_tray_lifecycle(self) -> None:
+        self.assertEqual(parse_hotkey_spec("Ctrl+Shift+S"), (MOD_NOREPEAT | MOD_CONTROL | MOD_SHIFT, ord("S")))
+        q: queue.Queue[str] = queue.Queue()
+        host = Win32TrayAndHotkeyHost(command_queue=q, use_print_screen=True, backup_hotkey="")
+        host.start()
+        try:
+            self.assertIn(host.prtsc_mode, ("hotkey", "ll_hook"))
+        finally:
+            host.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

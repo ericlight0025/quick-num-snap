@@ -1,0 +1,13 @@
+{
+  "temp_dir": "captures",
+  "max_temp_items": 100,
+  "use_print_screen": true,
+  "backup_hotkey": "",
+  "show_window_on_start": false,
+  "open_editor_after_capture": true,
+  "default_scale": 1.0,
+  "badge_color": "#E53935",
+  "ocr_enabled": true,
+  "ocr_upscale_min_height": 720,
+  "ocr_timeout_sec": 6.0
+}

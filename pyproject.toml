@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quick-num-snap"
+version = "1.1.0"
+description = "極簡一鍵擷圖、可移動數字圖層與即時 Windows 離線文字辨識暫存工具"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow>=10.0.0",
+]
+
+[project.gui-scripts]
+quick-num-snap = "quick_num_snap.__main__:main"
