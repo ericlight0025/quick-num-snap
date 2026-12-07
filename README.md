@@ -6,7 +6,7 @@
 
 以虛構庫存表示範框選擷圖、序號與數字標註，以及 OCR 文字。下圖為功能示意。
 
-![Quick Num Snap 示意圖：虛構庫存表、序號標註與 OCR 文字](docs/images/mock-inventory-demo.png)
+![Quick Num Snap 工作台示意圖：左側暫存紀錄、右上標號編輯、右下 OCR 文字](docs/images/quick-num-snap-workspace-demo.png)
 
 ## 核心特色
 
