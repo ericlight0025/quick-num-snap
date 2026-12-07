@@ -38,3 +38,16 @@
 - **開啟圖層編輯與暫存紀錄視窗**：雙擊 `open_history.bat`
 - **單次立即擷圖（不常駐）**：雙擊 `snap_once.bat`
 - **除錯日誌**：自動滾動寫入 `logs/quick_num_snap.log`。
+
+## 打包 Windows EXE
+
+在 Windows 的命令提示字元切到專案資料夾，安裝依賴並執行打包：
+
+```bat
+python -m venv .venv
+.venv\Scripts\activate.bat
+python -m pip install -r requirements.txt PyInstaller==6.20.0
+build_exe.bat
+```
+
+完成後雙擊 `dist\QuickNumSnap.exe`，程式會常駐系統匣。收到 EXE 的使用者可直接執行，不必安裝 Python。請把 EXE 放在可寫入的資料夾，因為 `captures/`、`logs/` 與選用的 `config.json` 都以 EXE 所在位置為基準。OCR 仍使用 Windows 本機辨識功能。

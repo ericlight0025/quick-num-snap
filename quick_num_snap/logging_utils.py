@@ -7,8 +7,9 @@ import sys
 import traceback
 from types import TracebackType
 
+from .app_paths import PACKAGE_ROOT
 
-PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+
 DEFAULT_LOG_DIR = PACKAGE_ROOT / "logs"
 LOGGER_NAME = "quick_num_snap"
 

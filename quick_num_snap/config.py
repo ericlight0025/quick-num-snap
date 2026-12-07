@@ -4,11 +4,11 @@ import json
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
+from .app_paths import PACKAGE_ROOT
 from .logging_utils import get_logger
 
 
 logger = get_logger("config")
-PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = PACKAGE_ROOT / "config.json"
 
 
