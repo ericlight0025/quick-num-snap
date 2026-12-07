@@ -39,6 +39,13 @@
 - **單次立即擷圖（不常駐）**：雙擊 `snap_once.bat`
 - **除錯日誌**：自動滾動寫入 `logs/quick_num_snap.log`。
 
+## 下載 Windows EXE
+
+Windows 10／11（64 位元）可直接下載並執行。
+
+- [從 Releases 下載 QuickNumSnap.exe](https://github.com/ericlight0025/quick-num-snap/releases/latest/download/QuickNumSnap.exe)
+- [查看 repo 內的 QuickNumSnap.exe](bin/QuickNumSnap.exe)
+
 ## 打包 Windows EXE
 
 在 Windows 的命令提示字元切到專案資料夾，安裝依賴並執行打包：
