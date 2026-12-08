@@ -69,6 +69,56 @@ class TestAnnotatorAndLayers(unittest.TestCase):
         self.assertNotEqual(rendered.getpixel((40, 40)), (30, 34, 45))
         self.assertNotEqual(rendered.getpixel((160, 80)), (30, 34, 45))
 
+    def test_pen_and_highlighter_strokes_hollow_hit_uniform_alpha_and_move(self) -> None:
+        session = AnnotationSession(default_scale=1.0)
+        # 畫一個中空紅框 (40,40)-(160,160)
+        pen_box = [(40.0, 40.0), (160.0, 40.0), (160.0, 160.0), (40.0, 160.0), (40.0, 40.0)]
+        pen_item = session.add_stroke("pen", pen_box)
+        self.assertIsNotNone(pen_item)
+
+        # 點在紅框線上應命中；點在中空框正中央 (100, 100) 不應誤命中（方便在紅圈內繼續蓋序號章）
+        self.assertEqual(session.hit_test(100.0, 40.0), 0)
+        self.assertIsNone(session.hit_test(100.0, 100.0))
+
+        # 畫一條來回折返的螢光筆，驗證半透明不遮字且折返處不會疊色變深
+        hl_pts = [(30.0, 100.0), (200.0, 100.0), (90.0, 100.0)]
+        hl_item = session.add_stroke("highlighter", hl_pts)
+        self.assertIsNotNone(hl_item)
+
+        # Z-order：螢光筆雖較晚畫，渲染順序仍應排在紅筆底層
+        self.assertEqual(session.ordered_indices_for_render(), [1, 0])
+
+        base = Image.new("RGB", (240, 200), (255, 255, 255))
+        # 在螢光筆路徑下方放一塊純黑文字像素，確認渲染後不是純黃也不是純白（文字仍清晰可見）
+        for bx in range(70, 80):
+            for by in range(96, 104):
+                base.putpixel((bx, by), (0, 0, 0))
+
+        rendered = session.render_onto_image(base)
+        hl_on_white_single = rendered.getpixel((180, 100))  # 未折返區段
+        hl_on_white_overlap = rendered.getpixel((120, 100))  # 折返重疊區段
+        hl_on_black_text = rendered.getpixel((75, 100))
+
+        # 折返重疊區與單次區顏色一致（無疊色黑塊），且白底變亮黃、黑字仍深色可讀
+        self.assertEqual(hl_on_white_single, hl_on_white_overlap)
+        self.assertEqual(hl_on_white_single[0], 255)
+        self.assertLess(hl_on_white_single[2], 200)
+        self.assertLess(hl_on_black_text[0], 140)
+
+        # 平移筆畫並序列化讀回驗證
+        session.nudge_at(0, 15.0, 10.0, 240.0, 200.0)
+        self.assertEqual(session.hit_test(115.0, 50.0), 0)
+        reloaded = AnnotationSession()
+        reloaded.load_list(session.to_list())
+        self.assertEqual(len(reloaded.items), 2)
+        self.assertEqual(reloaded.items[0].kind, "pen")
+        self.assertEqual(reloaded.items[1].kind, "highlighter")
+        self.assertEqual(reloaded.hit_test(115.0, 50.0), 0)
+
+    def test_readable_snippet_skips_gibberish(self) -> None:
+        raw = "ZUZb/| d/ö —C¯t¯\n↑\n訂單編號 ORD-2026-8891"
+        self.assertEqual(HistoryWindow.pick_readable_snippet(raw), "訂單編號 ORD-2026-8891")
+
 
 class TestStorageAndRaceFixes(unittest.TestCase):
     def test_unannotated_capture_skips_duplicate_raw_png_until_edited(self) -> None:

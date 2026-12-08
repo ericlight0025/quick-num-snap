@@ -9,7 +9,13 @@ from typing import Callable
 
 from PIL import Image, ImageEnhance, ImageTk
 
-from .annotator import AnnotationItem, AnnotationSession, get_item_sprite
+from .annotator import (
+    AnnotationItem,
+    AnnotationSession,
+    ToolMode,
+    get_item_sprite,
+    stroke_width_for,
+)
 from .config import AppConfig
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
@@ -156,6 +162,11 @@ class CaptureOverlay:
         self.crop_img: Image.Image | None = None
 
         self._mouse_pos: tuple[int, int] = (self.vw // 2, self.vh // 2)
+        self._tool_mode: ToolMode = "badge"
+        self._tool_btns: dict[ToolMode, tk.Button] = {}
+        self._active_stroke_raw: list[tuple[float, float]] = []
+        self._active_stroke_preview: list[tuple[float, float]] = []
+
         self._hover_item_idx: int | None = None
         self._selected_item_idx: int | None = None
         self._dragging_item_idx: int | None = None
@@ -272,6 +283,14 @@ class CaptureOverlay:
 
         rel_x = float(event.x - rx1)
         rel_y = float(event.y - ry1)
+
+        if self._tool_mode in ("pen", "highlighter"):
+            self._selected_item_idx = None
+            self._active_stroke_raw = [(rel_x, rel_y)]
+            self._active_stroke_preview = [(rel_x, rel_y)]
+            self._draw_live_stroke_on_canvas()
+            return
+
         hit_idx = self.session.hit_test(rel_x, rel_y)
         if hit_idx is not None:
             item = self.session.items[hit_idx]
@@ -298,6 +317,28 @@ class CaptureOverlay:
             self._draw_live_selection(x1, y1, x2, y2)
             return
 
+        if self.phase == "annotating" and self._active_stroke_raw and self.region:
+            rx1, ry1, rx2, ry2 = self.region
+            w = float(rx2 - rx1)
+            h = float(ry2 - ry1)
+            rel_x = max(0.0, min(w, float(event.x - rx1)))
+            rel_y = max(0.0, min(h, float(event.y - ry1)))
+            shift_held = (int(event.state) & 0x0001) != 0
+            sx0, sy0 = self._active_stroke_raw[0]
+            if shift_held:
+                if abs(rel_x - sx0) >= abs(rel_y - sy0):
+                    rel_y = sy0
+                else:
+                    rel_x = sx0
+                self._active_stroke_preview = [(sx0, sy0), (rel_x, rel_y)]
+            else:
+                lx, ly = self._active_stroke_raw[-1]
+                if (rel_x - lx) ** 2 + (rel_y - ly) ** 2 >= 2.25:
+                    self._active_stroke_raw.append((rel_x, rel_y))
+                self._active_stroke_preview = list(self._active_stroke_raw)
+            self._draw_live_stroke_on_canvas()
+            return
+
         if self.phase == "annotating" and self._dragging_item_idx is not None and self.region:
             rx1, ry1, rx2, ry2 = self.region
             w = rx2 - rx1
@@ -305,8 +346,7 @@ class CaptureOverlay:
             rel_x = max(0.0, min(float(w), float(event.x - rx1) + self._drag_offset[0]))
             rel_y = max(0.0, min(float(h), float(event.y - ry1) + self._drag_offset[1]))
             if 0 <= self._dragging_item_idx < len(self.session.items):
-                self.session.items[self._dragging_item_idx].x = rel_x
-                self.session.items[self._dragging_item_idx].y = rel_y
+                self.session.items[self._dragging_item_idx].move_to(rel_x, rel_y)
                 self._redraw_annotations()
 
     def _on_left_up(self, event: tk.Event) -> None:
@@ -322,7 +362,47 @@ class CaptureOverlay:
             return
 
         if self.phase == "annotating":
+            if self._active_stroke_raw and self._tool_mode in ("pen", "highlighter"):
+                pts = list(self._active_stroke_preview or self._active_stroke_raw)
+                self._active_stroke_raw.clear()
+                self._active_stroke_preview.clear()
+                self.canvas.delete("live_stroke")
+                added = self.session.add_stroke(self._tool_mode, pts)
+                if added is not None:
+                    self._selected_item_idx = len(self.session.items) - 1
+                self._redraw_annotations()
+                self._update_hint_bar()
             self._dragging_item_idx = None
+
+    def _draw_live_stroke_on_canvas(self) -> None:
+        self.canvas.delete("live_stroke")
+        if not self.region or not self._active_stroke_preview:
+            return
+        rx1, ry1, _, _ = self.region
+        is_hl = self._tool_mode == "highlighter"
+        width_px = max(2, int(round(stroke_width_for(self._tool_mode, self.session.current_scale))))
+        color = "#FACC15" if is_hl else "#EF4444"
+        stipple = "gray50" if is_hl else ""
+
+        pts = [(rx1 + px, ry1 + py) for (px, py) in self._active_stroke_preview]
+        if len(pts) == 1:
+            r = width_px / 2.0
+            x0, y0 = pts[0]
+            self.canvas.create_oval(
+                x0 - r, y0 - r, x0 + r, y0 + r,
+                fill=color, outline="", stipple=stipple, tags="live_stroke",
+            )
+        else:
+            flat = [coord for pt in pts for coord in pt]
+            self.canvas.create_line(
+                *flat,
+                fill=color,
+                width=width_px,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                stipple=stipple,
+                tags="live_stroke",
+            )
 
     def _draw_live_selection(self, x1: int, y1: int, x2: int, y2: int) -> None:
         self.canvas.delete("selection_box")
@@ -393,11 +473,11 @@ class CaptureOverlay:
     def _build_bottom_panel(self, x1: int, y1: int, x2: int, y2: int) -> None:
         s = self.ui_scale
         region_w = x2 - x1
-        min_w = int(760 * s)
-        max_w = int(1220 * s)
+        min_w = int(880 * s)
+        max_w = int(1320 * s)
         margin = int(18 * s)
         panel_w = min(self.vw - margin * 2, max(min_w, min(max_w, region_w)))
-        panel_h = min(int(300 * s), max(int(245 * s), self.vh // 4))
+        panel_h = min(int(305 * s), max(int(248 * s), self.vh // 4))
 
         px = max(margin, min(x1, self.vw - panel_w - margin))
         gap = int(14 * s)
@@ -418,12 +498,38 @@ class CaptureOverlay:
         )
         self._panel_frame = panel
 
-        # 單一對齊工具列：左側為狀態與簡潔鍵位提示，右側為統一高度的操作按鈕
-        top_bar = tk.Frame(panel, bg="#181D2A", padx=int(16 * s), pady=int(10 * s))
+        # 單一對齊工具列：左側為 [序號 | 紅筆 | 螢光筆] 切換與狀態，右側為操作按鈕
+        top_bar = tk.Frame(panel, bg="#181D2A", padx=int(14 * s), pady=int(9 * s))
         top_bar.pack(fill="x")
         top_bar.bind("<ButtonPress-1>", self._start_panel_drag)
         top_bar.bind("<B1-Motion>", self._do_panel_drag)
         top_bar.bind("<ButtonRelease-1>", self._stop_panel_drag)
+
+        tool_group = tk.Frame(top_bar, bg="#111520", padx=int(2 * s), pady=int(2 * s))
+        tool_group.pack(side="left", padx=(0, int(12 * s)))
+
+        t_specs: list[tuple[ToolMode, str]] = [
+            ("badge", "序號 (B)"),
+            ("pen", "● 紅筆 (P)"),
+            ("highlighter", "● 螢光筆 (H)"),
+        ]
+        self._tool_btns = {}
+        for t_mode, t_label in t_specs:
+            b = tk.Button(
+                tool_group,
+                text=t_label,
+                command=lambda m=t_mode: self._set_tool_mode(m),
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                padx=int(10 * s),
+                pady=int(4 * s),
+                cursor="hand2",
+                font=("Microsoft JhengHei UI", 9, "bold"),
+            )
+            b.pack(side="left", padx=int(1 * s))
+            self._tool_btns[t_mode] = b
+        self._refresh_tool_button_styles()
 
         left_info = tk.Frame(top_bar, bg="#181D2A")
         left_info.pack(side="left", fill="y")
@@ -673,6 +779,34 @@ class CaptureOverlay:
         )
         self.canvas.focus_set()
 
+    def _set_tool_mode(self, mode: ToolMode) -> None:
+        if self._typing_text:
+            self._commit_typing_buffer()
+        self._tool_mode = mode
+        self._hover_item_idx = None
+        self._refresh_tool_button_styles()
+        self._update_hint_bar()
+        self._redraw_annotations()
+        self.canvas.focus_set()
+
+    def _refresh_tool_button_styles(self) -> None:
+        active_styles: dict[ToolMode, tuple[str, str, str]] = {
+            "badge": ("#2563EB", "#FFFFFF", "#3B82F6"),
+            "pen": ("#DC2626", "#FFFFFF", "#EF4444"),
+            "highlighter": ("#CA8A04", "#FEF9C3", "#EAB308"),
+        }
+        inactive_fg: dict[ToolMode, str] = {
+            "badge": "#CBD5E1",
+            "pen": "#FCA5A5",
+            "highlighter": "#FDE047",
+        }
+        for m, btn in self._tool_btns.items():
+            if m == self._tool_mode:
+                bg, fg, abg = active_styles[m]
+                btn.configure(bg=bg, fg=fg, activebackground=abg, activeforeground="#FFFFFF")
+            else:
+                btn.configure(bg="#1E2536", fg=inactive_fg[m], activebackground="#2B344A", activeforeground="#FFFFFF")
+
     # ---------------- 標註互動 ----------------
     def _on_mouse_move(self, event: tk.Event) -> None:
         self._mouse_pos = (event.x, event.y)
@@ -686,10 +820,14 @@ class CaptureOverlay:
 
         rx1, ry1, rx2, ry2 = self.region
         if rx1 <= event.x <= rx2 and ry1 <= event.y <= ry2:
-            rel_x = float(event.x - rx1)
-            rel_y = float(event.y - ry1)
-            new_hover = self.session.hit_test(rel_x, rel_y)
-            self.canvas.configure(cursor="fleur" if new_hover is not None else "tcross")
+            if self._tool_mode in ("pen", "highlighter"):
+                new_hover = None
+                self.canvas.configure(cursor="pencil" if self._tool_mode == "pen" else "tcross")
+            else:
+                rel_x = float(event.x - rx1)
+                rel_y = float(event.y - ry1)
+                new_hover = self.session.hit_test(rel_x, rel_y)
+                self.canvas.configure(cursor="fleur" if new_hover is not None else "tcross")
         else:
             new_hover = None
             self.canvas.configure(cursor="arrow")
@@ -797,6 +935,26 @@ class CaptureOverlay:
                 self._commit_typing_buffer()
             return "break"
 
+        if not self._typing_text and not ctrl_held:
+            low_k = keysym.lower()
+            if low_k in ("b", "v"):
+                self._set_tool_mode("badge")
+                return "break"
+            if low_k in ("p", "r"):
+                self._set_tool_mode("pen")
+                return "break"
+            if low_k in ("h", "m"):
+                self._set_tool_mode("highlighter")
+                return "break"
+            if keysym == "bracketleft":
+                self.session.adjust_scale(-1)
+                self._update_hint_bar()
+                return "break"
+            if keysym == "bracketright":
+                self.session.adjust_scale(1)
+                self._update_hint_bar()
+                return "break"
+
         ch = _NUMPAD_MAP.get(keysym) or (event.char if event.char and len(event.char) == 1 else "")
         if not ch or ctrl_held:
             return None
@@ -848,8 +1006,12 @@ class CaptureOverlay:
         name_part = f"檔名：{self._custom_name}" if self._custom_name else "F2 命名"
         if self._typing_text:
             self._hint_var.set(f"輸入中「{self._typing_text}」 · 移開滑鼠定案")
+        elif self._tool_mode == "pen":
+            self._hint_var.set(f"拖曳畫紅線（按住 Shift 畫直線） · 滾輪粗細 · {name_part}")
+        elif self._tool_mode == "highlighter":
+            self._hint_var.set(f"拖曳畫螢光筆（按住 Shift 畫水平直線） · 滾輪粗細 · {name_part}")
         else:
-            self._hint_var.set(f"左鍵標 [{nxt}] · 敲數字鍵輸入 · 按住號碼拖曳 · {name_part}")
+            self._hint_var.set(f"左鍵標 [{nxt}] · 敲數字鍵輸入 · 按住拖曳 · {name_part}")
 
     def _prompt_custom_name(self) -> None:
         """擷圖當下按 F2 預先命名，按 Enter 暫存時直接使用此檔名。"""
@@ -926,7 +1088,8 @@ class CaptureOverlay:
             return
         rx1, ry1, _, _ = self.region
 
-        for idx, item in enumerate(self.session.items):
+        for idx in self.session.ordered_indices_for_render():
+            item = self.session.items[idx]
             sprite = get_item_sprite(item, hex_color=self.session.badge_color, active_typing=False)
             tk_img = ImageTk.PhotoImage(sprite)
             self._annot_sprite_tks.append(tk_img)

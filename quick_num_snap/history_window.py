@@ -9,7 +9,13 @@ from typing import Callable
 
 from PIL import Image, ImageTk
 
-from .annotator import AnnotationItem, AnnotationSession, get_item_sprite
+from .annotator import (
+    AnnotationItem,
+    AnnotationSession,
+    ToolMode,
+    get_item_sprite,
+    stroke_width_for,
+)
 from .config import AppConfig
 from .logging_utils import get_logger
 from .storage import (
@@ -83,7 +89,12 @@ class HistoryWindow:
         self._scaled_base_tk: ImageTk.PhotoImage | None = None
         self._sprite_tks: list[ImageTk.PhotoImage] = []
 
-        # 圖層互動狀態
+        # 圖層與工具互動狀態
+        self._tool_mode: ToolMode = "badge"
+        self._tool_btns: dict[ToolMode, tk.Button] = {}
+        self._active_stroke_raw: list[tuple[float, float]] = []
+        self._active_stroke_preview: list[tuple[float, float]] = []
+
         self._mouse_canvas_pos: tuple[int, int] = (200, 150)
         self._hover_layer_idx: int | None = None
         self._selected_layer_idx: int | None = None
@@ -233,7 +244,7 @@ class HistoryWindow:
 
         tk.Label(
             title_box,
-            text="PrtSc 擷圖  ·  左鍵標序號  ·  數字鍵打多位數  ·  滾輪縮放圖片  ·  F2 改檔名",
+            text="PrtSc 擷圖  ·  序號(B) / 紅筆(P) / 螢光筆(H)  ·  數字鍵打多位數  ·  滾輪縮放  ·  F2 改名",
             bg="#151A25",
             fg="#94A3B8",
             font=("Microsoft JhengHei UI", 9),
@@ -358,13 +369,32 @@ class HistoryWindow:
         img_title_group = tk.Frame(img_header, bg="#181E2C")
         img_title_group.pack(side="left", fill="y")
 
-        tk.Label(
-            img_title_group,
-            text="圖片標號編輯",
-            bg="#181E2C",
-            fg="#E2E8F0",
-            font=("Microsoft JhengHei UI", 10, "bold"),
-        ).pack(side="left")
+        # 標註工具模式切換組 [ 序號 (B) | ● 紅筆 (P) | ● 螢光筆 (H) ]
+        tool_group = tk.Frame(img_title_group, bg="#10141F", padx=int(2 * s), pady=int(2 * s))
+        tool_group.pack(side="left", padx=(0, int(12 * s)))
+
+        t_specs: list[tuple[ToolMode, str]] = [
+            ("badge", "序號 (B)"),
+            ("pen", "● 紅筆 (P)"),
+            ("highlighter", "● 螢光筆 (H)"),
+        ]
+        self._tool_btns = {}
+        for t_mode, t_label in t_specs:
+            b = tk.Button(
+                tool_group,
+                text=t_label,
+                command=lambda m=t_mode: self._set_tool_mode(m),
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                padx=int(10 * s),
+                pady=int(4 * s),
+                cursor="hand2",
+                font=("Microsoft JhengHei UI", 9, "bold"),
+            )
+            b.pack(side="left", padx=int(1 * s))
+            self._tool_btns[t_mode] = b
+        self._refresh_tool_button_styles()
 
         self._file_var = tk.StringVar(value="")
         file_lbl = tk.Label(
@@ -1076,11 +1106,10 @@ class HistoryWindow:
                 draw_y = int(round(self._off_y + src_y0 * s))
                 self.editor_canvas.create_image(draw_x, draw_y, image=self._scaled_base_tk, anchor="nw")
 
-        for idx, item in enumerate(self._session.items):
+        for idx in self._session.ordered_indices_for_render():
+            item = self._session.items[idx]
             cx = int(round(self._off_x + item.x * s))
             cy = int(round(self._off_y + item.y * s))
-            if cx < -200 or cy < -200 or cx > cw + 200 or cy > ch + 200:
-                continue
 
             sprite = get_item_sprite(item, hex_color=self._session.badge_color, active_typing=False)
             if abs(s - 1.0) > 0.005:
@@ -1090,13 +1119,18 @@ class HistoryWindow:
             else:
                 sprite_disp = sprite
 
+            hw_sp = sprite_disp.width // 2
+            hh_sp = sprite_disp.height // 2
+            if (cx + hw_sp) < -50 or (cy + hh_sp) < -50 or (cx - hw_sp) > cw + 50 or (cy - hh_sp) > ch + 50:
+                continue
+
             tk_sp = ImageTk.PhotoImage(sprite_disp)
             self._sprite_tks.append(tk_sp)
             self.editor_canvas.create_image(cx, cy, image=tk_sp, anchor="center")
 
             if idx == self._selected_layer_idx or idx == self._hover_layer_idx:
-                hw = sprite_disp.width // 2 + int(4 * self.ui_scale)
-                hh = sprite_disp.height // 2 + int(4 * self.ui_scale)
+                hw = hw_sp + int(4 * self.ui_scale)
+                hh = hh_sp + int(4 * self.ui_scale)
                 color = "#FACC15" if idx == self._selected_layer_idx else "#38BDF8"
                 self.editor_canvas.create_rectangle(
                     cx - hw,
@@ -1127,7 +1161,40 @@ class HistoryWindow:
             cy = int(round(self._off_y + preview.y * s))
             self.editor_canvas.create_image(cx, cy, image=tk_sp, anchor="center")
 
-    # ---------------- 圖層拖曳、縮放、增刪、方向鍵微調 ----------------
+    # ---------------- 工具模式、圖層拖曳、筆畫繪製、縮放、方向鍵微調 ----------------
+    def _set_tool_mode(self, mode: ToolMode) -> None:
+        if self._typing_text:
+            self._commit_typing_in_editor()
+        self._tool_mode = mode
+        self._hover_layer_idx = None
+        self._refresh_tool_button_styles()
+        self._redraw_editor_canvas()
+        self.editor_canvas.focus_set()
+
+    def _refresh_tool_button_styles(self) -> None:
+        active_styles: dict[ToolMode, tuple[str, str, str]] = {
+            "badge": ("#2563EB", "#FFFFFF", "#3B82F6"),
+            "pen": ("#DC2626", "#FFFFFF", "#EF4444"),
+            "highlighter": ("#CA8A04", "#FEF9C3", "#EAB308"),
+        }
+        inactive_fg: dict[ToolMode, str] = {
+            "badge": "#CBD5E1",
+            "pen": "#FCA5A5",
+            "highlighter": "#FDE047",
+        }
+        for m, btn in self._tool_btns.items():
+            if m == self._tool_mode:
+                bg, fg, abg = active_styles[m]
+                btn.configure(bg=bg, fg=fg, activebackground=abg, activeforeground="#FFFFFF")
+            else:
+                btn.configure(bg="#1E2536", fg=inactive_fg[m], activebackground="#2B344A", activeforeground="#FFFFFF")
+
+    def _invalidate_thumb_cache_for(self, png_path: Path) -> None:
+        p_str = str(png_path)
+        stale_keys = [k for k in self._thumb_cache if k[0] == p_str]
+        for k in stale_keys:
+            self._thumb_cache.pop(k, None)
+
     def _push_undo_snapshot(self) -> None:
         self._undo_stack.append(copy.deepcopy(self._session.to_list()))
         if len(self._undo_stack) > 50:
@@ -1138,6 +1205,8 @@ class HistoryWindow:
             return
         cap = self.captures[self._selected_capture_idx]
         final_img = save_updated_capture_layers(cap, self._base_img, self._session)
+        self._invalidate_thumb_cache_for(cap.png_path)
+        self._rebuild_listbox_labels_preserve_selection()
         copied = copy_image_to_clipboard(final_img)
         self._update_file_meta_label(cap)
         if copied:
@@ -1145,6 +1214,36 @@ class HistoryWindow:
         else:
             logger.warning("更新圖層後寫入剪貼簿失敗 (%s)", cap.stem)
             self._flash_status("圖層已存檔，但剪貼簿忙碌未同步（請點「複製圖片」重試）", is_error=True)
+
+    def _draw_live_stroke_in_editor(self) -> None:
+        self.editor_canvas.delete("live_stroke")
+        if not self._active_stroke_preview:
+            return
+        s = self._disp_scale
+        is_hl = self._tool_mode == "highlighter"
+        width_px = max(2, int(round(stroke_width_for(self._tool_mode, self._session.current_scale) * s)))
+        color = "#FACC15" if is_hl else "#EF4444"
+        stipple = "gray50" if is_hl else ""
+
+        pts = [(self._off_x + px * s, self._off_y + py * s) for (px, py) in self._active_stroke_preview]
+        if len(pts) == 1:
+            r = width_px / 2.0
+            x0, y0 = pts[0]
+            self.editor_canvas.create_oval(
+                x0 - r, y0 - r, x0 + r, y0 + r,
+                fill=color, outline="", stipple=stipple, tags="live_stroke",
+            )
+        else:
+            flat = [coord for pt in pts for coord in pt]
+            self.editor_canvas.create_line(
+                *flat,
+                fill=color,
+                width=width_px,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                stipple=stipple,
+                tags="live_stroke",
+            )
 
     def _on_canvas_motion(self, event: tk.Event) -> None:
         self._mouse_canvas_pos = (event.x, event.y)
@@ -1162,8 +1261,12 @@ class HistoryWindow:
 
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
         if self._is_inside_image(ix, iy):
-            hit = self._session.hit_test(ix, iy)
-            self.editor_canvas.configure(cursor="fleur" if hit is not None else "tcross")
+            if self._tool_mode in ("pen", "highlighter"):
+                hit = None
+                self.editor_canvas.configure(cursor="pencil" if self._tool_mode == "pen" else "tcross")
+            else:
+                hit = self._session.hit_test(ix, iy)
+                self.editor_canvas.configure(cursor="fleur" if hit is not None else "tcross")
         else:
             hit = None
             self.editor_canvas.configure(cursor="arrow")
@@ -1187,6 +1290,13 @@ class HistoryWindow:
         if not self._is_inside_image(ix, iy):
             self._selected_layer_idx = None
             self._redraw_editor_canvas()
+            return
+
+        if self._tool_mode in ("pen", "highlighter"):
+            self._selected_layer_idx = None
+            self._active_stroke_raw = [(ix, iy)]
+            self._active_stroke_preview = [(ix, iy)]
+            self._draw_live_stroke_in_editor()
             return
 
         hit_idx = self._session.hit_test(ix, iy)
@@ -1213,7 +1323,30 @@ class HistoryWindow:
         if self._pan_drag_start is not None:
             self._on_pan_drag(event)
             return
-        if self._base_img is None or self._dragging_layer_idx is None:
+        if self._base_img is None:
+            return
+
+        if self._active_stroke_raw and self._tool_mode in ("pen", "highlighter"):
+            ix, iy = self._canvas_to_image_coords(event.x, event.y)
+            ix = max(0.0, min(float(self._base_img.width), ix))
+            iy = max(0.0, min(float(self._base_img.height), iy))
+            shift_held = (int(event.state) & 0x0001) != 0
+            sx0, sy0 = self._active_stroke_raw[0]
+            if shift_held:
+                if abs(ix - sx0) >= abs(iy - sy0):
+                    iy = sy0
+                else:
+                    ix = sx0
+                self._active_stroke_preview = [(sx0, sy0), (ix, iy)]
+            else:
+                lx, ly = self._active_stroke_raw[-1]
+                if (ix - lx) ** 2 + (iy - ly) ** 2 >= 2.25:
+                    self._active_stroke_raw.append((ix, iy))
+                self._active_stroke_preview = list(self._active_stroke_raw)
+            self._draw_live_stroke_in_editor()
+            return
+
+        if self._dragging_layer_idx is None:
             return
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
         nx = max(0.0, min(float(self._base_img.width), ix + self._drag_offset_img[0]))
@@ -1222,13 +1355,25 @@ class HistoryWindow:
             item = self._session.items[self._dragging_layer_idx]
             if abs(item.x - nx) > 0.3 or abs(item.y - ny) > 0.3:
                 self._drag_moved = True
-            item.x = nx
-            item.y = ny
+            item.move_to(nx, ny)
             self._redraw_editor_canvas()
 
     def _on_canvas_left_up(self, event: tk.Event) -> None:
         if self._pan_drag_start is not None:
             self._on_pan_end(event)
+            return
+        if self._active_stroke_raw and self._tool_mode in ("pen", "highlighter"):
+            pts = list(self._active_stroke_preview or self._active_stroke_raw)
+            self._active_stroke_raw.clear()
+            self._active_stroke_preview.clear()
+            self.editor_canvas.delete("live_stroke")
+            self._push_undo_snapshot()
+            added = self._session.add_stroke(self._tool_mode, pts)
+            if added is not None:
+                self._selected_layer_idx = len(self._session.items) - 1
+            self._redraw_editor_canvas()
+            tool_name = "螢光筆" if self._tool_mode == "highlighter" else "紅筆"
+            self._persist_layers_and_sync_clipboard(f"已新增{tool_name}標記並同步剪貼簿")
             return
         if self._dragging_layer_idx is not None:
             moved = self._drag_moved
@@ -1262,17 +1407,24 @@ class HistoryWindow:
         if self._base_img is None:
             return
         ctrl_held = (int(event.state) & 0x0004) != 0
+        shift_held = (int(event.state) & 0x0001) != 0
         steps = 1 if event.delta > 0 else -1
+
+        # Shift + 滾輪：快速調整目前畫筆／螢光筆／標號預設粗細
+        if shift_held and not ctrl_held:
+            new_sc = self._session.adjust_scale(steps, target_index=None)
+            self._flash_status(f"畫筆／標號尺寸：{int(round(new_sc * 100))}%", is_error=False)
+            return
 
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
         hit_idx = None if (ctrl_held or self._typing_text) else self._session.hit_test(ix, iy)
 
-        # 滑鼠指在 1,2,3 標號上轉滾輪 -> 調整該顆標號大小；指在圖片空白處（或按 Ctrl）轉滾輪 -> 放大縮小整張圖片！
+        # 滑鼠指在既有標號或筆畫上轉滾輪 -> 調整該圖層粗細大小；指在空白處轉滾輪 -> 放大縮小整張圖片！
         if hit_idx is not None:
             self._push_undo_snapshot()
             self._session.adjust_scale(steps, target_index=hit_idx)
             self._redraw_editor_canvas()
-            self._persist_layers_and_sync_clipboard("已調整標號大小並同步剪貼簿")
+            self._persist_layers_and_sync_clipboard("已調整圖層大小並同步剪貼簿")
             return
 
         self._step_zoom(steps, anchor_canvas=(event.x, event.y))
@@ -1312,6 +1464,26 @@ class HistoryWindow:
             if self._typing_text:
                 self._typing_text = ""
                 self._redraw_editor_canvas()
+                return "break"
+
+        if not self._typing_text and not ctrl_held:
+            low_k = keysym.lower()
+            if low_k in ("b", "v"):
+                self._set_tool_mode("badge")
+                return "break"
+            if low_k in ("p", "r"):
+                self._set_tool_mode("pen")
+                return "break"
+            if low_k in ("h", "m"):
+                self._set_tool_mode("highlighter")
+                return "break"
+            if keysym == "bracketleft":
+                sc = self._session.adjust_scale(-1)
+                self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
+                return "break"
+            if keysym == "bracketright":
+                sc = self._session.adjust_scale(1)
+                self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
                 return "break"
 
         if not self._typing_text and self._selected_layer_idx is not None:
