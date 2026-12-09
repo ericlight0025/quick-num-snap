@@ -1,5 +1,16 @@
 # Quick Num Snap（極簡一鍵擷圖 ＋ 可移動數字圖層 ＋ 即時文字辨識暫存工具）
 
+![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![GUI Tkinter](https://img.shields.io/badge/GUI-Tkinter-1f6feb)
+![影像 Pillow](https://img.shields.io/badge/%E5%BD%B1%E5%83%8F-Pillow-8CAAE6)
+![OCR Windows.Media.Ocr（WinRT）](https://img.shields.io/badge/OCR-Windows.Media.Ocr%EF%BC%88WinRT%EF%BC%89-0078D6)
+![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
+![打包 PyInstaller](https://img.shields.io/badge/%E6%89%93%E5%8C%85-PyInstaller-4B8BBE)
+![網路 完全離線](https://img.shields.io/badge/%E7%B6%B2%E8%B7%AF-%E5%AE%8C%E5%85%A8%E9%9B%A2%E7%B7%9A-lightgrey)
+![License MIT](https://img.shields.io/badge/License-MIT-yellow)
+
+**技術標籤：** `Python 3.10+` `Tkinter` `Pillow` `Windows.Media.Ocr（WinRT OCR）` `Win32 API（ctypes）` `RegisterHotKey 全域快捷鍵` `系統匣常駐` `多螢幕／高 DPI` `PyInstaller` `unittest` `Windows 10/11` `離線` `MIT`
+
 專為「按一下擷圖 → 圖上直接標數字（隨時可移動圖層）+ 下方立刻產生所有文字 → 按 `Enter` 進剪貼簿並回到編輯模式」設計的 Windows 輕量常駐工具。
 
 ## 使用案例
