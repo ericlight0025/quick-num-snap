@@ -57,7 +57,6 @@
 Windows 10／11（64 位元）可直接下載並執行。
 
 - [從 Releases 下載 QuickNumSnap.exe](https://github.com/ericlight0025/quick-num-snap/releases/latest/download/QuickNumSnap.exe)
-- [查看 repo 內的 QuickNumSnap.exe](bin/QuickNumSnap.exe)
 
 ## 打包 Windows EXE
 
