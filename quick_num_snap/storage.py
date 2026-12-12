@@ -46,6 +46,48 @@ def layers_json_path_for(temp_dir: Path, stem: str) -> Path:
     return temp_dir / LAYERS_SUBDIR / f"{stem}.layers.json"
 
 
+OWNED_MANIFEST = "owned_captures.txt"
+
+
+def _manifest_path(temp_dir: Path) -> Path:
+    return temp_dir / LAYERS_SUBDIR / OWNED_MANIFEST
+
+
+def _read_owned_stems(temp_dir: Path) -> set[str]:
+    path = _manifest_path(temp_dir)
+    try:
+        return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        logger.warning("讀取擷圖清單 %s 失敗：%s", path, exc)
+        return set()
+
+
+def _write_owned_stems(temp_dir: Path, stems: set[str]) -> None:
+    path = _manifest_path(temp_dir)
+    try:
+        _layers_dir(temp_dir)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text("\n".join(sorted(stems)) + ("\n" if stems else ""), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning("寫入擷圖清單 %s 失敗：%s", path, exc)
+
+
+def _mark_owned(temp_dir: Path, stem: str, old_stem: str | None = None) -> None:
+    stems = _read_owned_stems(temp_dir)
+    if old_stem:
+        stems.discard(old_stem)
+    stems.add(stem)
+    _write_owned_stems(temp_dir, stems)
+
+
+def _is_owned_capture(png_path: Path, owned: set[str]) -> bool:
+    """只有本工具產生的擷圖才可被自動清理：預設 snap_ 檔名，或記錄在擷圖清單中（含改名後的檔案）。"""
+    return bool(_STEM_RE.match(png_path.stem)) or png_path.stem in owned
+
+
 def sanitize_capture_stem(raw_name: str) -> str:
     """清理使用者輸入的檔名（自動去除副檔名與 Windows 非法字元）。"""
     cleaned = (raw_name or "").strip()
@@ -169,6 +211,7 @@ def save_capture_pair(
         except Exception as exc:
             logger.warning("儲存非破壞性圖層資料失敗 (%s)：%s", stem, exc)
 
+    _mark_owned(temp_dir, stem)
     prune_old_captures(temp_dir, max_items=max_items)
     sync_latest_txt(temp_dir)
 
@@ -213,6 +256,7 @@ def rename_capture(cap: SavedCapture, new_raw_name: str) -> SavedCapture:
     if old_json.exists():
         old_json.rename(new_json)
 
+    _mark_owned(temp_dir, new_stem, old_stem=cap.stem)
     sync_latest_txt(temp_dir)
     return SavedCapture(
         stem=new_stem,
@@ -307,8 +351,15 @@ def prune_old_captures(temp_dir: Path, max_items: int = 100) -> int:
     if max_items <= 0 or not temp_dir.exists():
         return 0
 
-    png_files = sorted(_list_capture_pngs(temp_dir), key=_capture_order_key, reverse=True)
+    # 只清理本工具產生的擷圖，避免 temp_dir 指向既有資料夾（例如「圖片」）時刪到使用者自己的 PNG。
+    owned = _read_owned_stems(temp_dir)
+    png_files = sorted(
+        (p for p in _list_capture_pngs(temp_dir) if _is_owned_capture(p, owned)),
+        key=_capture_order_key,
+        reverse=True,
+    )
     removed = 0
+    pruned_stems: set[str] = set()
     for old_png in png_files[max_items:]:
         stem = old_png.stem
         old_txt = old_png.with_suffix(".txt")
@@ -321,7 +372,11 @@ def prune_old_captures(temp_dir: Path, max_items: int = 100) -> int:
                 target.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("清理舊暫存檔 %s 失敗：%s", target, exc)
+        if not old_png.exists():
+            pruned_stems.add(stem)
 
+    if pruned_stems & owned:
+        _write_owned_stems(temp_dir, owned - pruned_stems)
     if removed > 0:
         sync_latest_txt(temp_dir)
     return removed
