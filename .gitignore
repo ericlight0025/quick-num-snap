@@ -36,3 +36,7 @@ auth.json
 *.key
 id_rsa*
 id_ed25519*
+
+# --- 編譯好的執行檔不進 git（2026-12-12）：請從 GitHub Releases 下載 ---
+bin/
+*.exe
