@@ -18,6 +18,7 @@ from .win32_bridge import (
     SingleInstanceMutex,
     Win32TrayAndHotkeyHost,
     enable_per_monitor_dpi_awareness,
+    replace_older_instance,
     signal_existing_instance_capture,
     signal_existing_instance_history,
 )
@@ -239,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     mutex = SingleInstanceMutex()
-    if mutex.already_running and signal_existing_instance_capture():
+    if mutex.already_running and not replace_older_instance() and signal_existing_instance_capture():
         mutex.close()
         return 0
 

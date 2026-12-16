@@ -10,6 +10,8 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont, ImageGrab
 
+from . import __version__
+
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -86,6 +88,16 @@ user32.DestroyWindow.argtypes = [wintypes.HWND]
 user32.DestroyWindow.restype = wintypes.BOOL
 user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
 user32.FindWindowW.restype = wintypes.HWND
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND,
+    wintypes.UINT,
+    WPARAM,
+    LPARAM,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_size_t),
+]
+user32.SendMessageTimeoutW.restype = LRESULT
 user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
 user32.LoadIconW.restype = wintypes.HICON
 user32.CreatePopupMenu.argtypes = []
@@ -146,6 +158,7 @@ WM_USER = 0x0400
 WM_TRAYICON = WM_USER + 20
 WM_TRIGGER_CAPTURE = WM_USER + 21
 WM_OPEN_HISTORY = WM_USER + 22
+WM_QUERY_VERSION = WM_USER + 23  # 回傳 APP_VERSION_CODE；1.1.0 以前不認得此訊息，會回傳 0
 
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
@@ -191,6 +204,15 @@ HOTKEY_ID_CTRL_PRTSC = 2
 HOTKEY_ID_BACKUP = 3
 
 ERROR_ALREADY_EXISTS = 183
+SMTO_ABORTIFHUNG = 0x0002
+
+
+def _version_code(version: str) -> int:
+    major, minor, patch = (int(part) for part in version.split("."))
+    return major * 1_000_000 + minor * 1_000 + patch
+
+
+APP_VERSION_CODE = _version_code(__version__)
 
 
 def enable_per_monitor_dpi_awareness() -> None:
@@ -354,6 +376,34 @@ def signal_existing_instance_capture(window_title: str = "QuickNumSnap_TrayHost_
     if hwnd:
         user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0)
         return True
+    return False
+
+
+def replace_older_instance(
+    my_version: int = APP_VERSION_CODE,
+    window_title: str = "QuickNumSnap_TrayHost_v1",
+    timeout_sec: float = 10.0,
+) -> bool:
+    """
+    若常駐中的是舊版，請它正常結束並等它離開，讓剛開啟的新版接手；回傳是否已可接手。
+    少了這一步，使用者下載新版後直接雙擊，叫出來的仍會是還留在系統匣的舊版。
+    """
+    hwnd = user32.FindWindowW("QuickNumSnapTrayWndClass", window_title)
+    if not hwnd:
+        return False
+    running_version = ctypes.c_size_t(0)
+    answered = user32.SendMessageTimeoutW(
+        hwnd, WM_QUERY_VERSION, 0, 0, SMTO_ABORTIFHUNG, 2000, ctypes.byref(running_version)
+    )
+    if not answered or running_version.value >= my_version:
+        return False
+
+    user32.PostMessageW(hwnd, WM_COMMAND, ID_TRAY_EXIT, 0)
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if not user32.FindWindowW("QuickNumSnapTrayWndClass", window_title):
+            return True
+        time.sleep(0.05)
     return False
 
 
@@ -650,6 +700,8 @@ class Win32TrayAndHotkeyHost:
             if msg == WM_OPEN_HISTORY:
                 self._emit("history")
                 return 0
+            if msg == WM_QUERY_VERSION:
+                return APP_VERSION_CODE
             if msg == WM_TRAYICON:
                 event_code = lparam & 0xFFFF
                 if event_code == WM_LBUTTONUP:
