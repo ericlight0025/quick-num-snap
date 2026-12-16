@@ -14,6 +14,7 @@ from .annotator import AnnotationSession, ToolMode, stroke_width_for
 from .config import AppConfig
 from .editing import DRAW_TOOLS, AnnotationEditor, key_modifiers
 from .logging_utils import get_logger
+from .pin_window import PinWindow
 from .storage import (
     SavedCapture,
     list_recent_captures,
@@ -79,11 +80,16 @@ class HistoryWindow:
         config: AppConfig,
         on_trigger_capture: Callable[[], None] | None = None,
         on_quit_app: Callable[[], None] | None = None,
+        on_command: Callable[[str], None] | None = None,
+        on_pin: Callable[[Image.Image, str], object] | None = None,
     ) -> None:
         self.root = root
         self.config = config
         self.on_trigger_capture = on_trigger_capture
         self.on_quit_app = on_quit_app
+        self.on_command = on_command  # 其他擷圖方式：capture_window / capture_screen / capture_repeat / capture_delay:秒
+        self.on_pin = on_pin
+        self.pins: list[PinWindow] = []  # 沒有主程式代管時（單獨開編輯器）自己保存
         self._dpi_scale = self.ui_scale = get_system_dpi_scale()
 
         self.captures: list[SavedCapture] = []
@@ -217,6 +223,9 @@ class HistoryWindow:
         if self.on_trigger_capture:
             ui.button(header, "擷取新圖   PrtSc", self._capture_now, s, glyph="capture",
                       tone="primary").pack(side="right", padx=(gap, 0))
+        if self.on_command:
+            self._capture_menu_btn = ui.button(header, "更多擷取 ▾", self._show_capture_menu, s, tone="quiet")
+            self._capture_menu_btn.pack(side="right", padx=(gap, 0))
         ui.button(header, "暫存匣", self._open_folder, s, glyph="folder", tone="quiet").pack(side="right")
         self._file_var = tk.StringVar()
         file_label = tk.Label(header, textvariable=self._file_var, bg=ui.PANEL, fg=ui.MUTED,
@@ -312,6 +321,7 @@ class HistoryWindow:
         self._tool_btns = ui.tools(toolbar, s, self._set_tool_mode)
         self._refresh_tool_button_styles()
         ui.button(toolbar, "複製圖片", self._copy_selected_image, s, glyph="copy").pack(side="right")
+        ui.button(toolbar, "釘選", self._pin_selected_image, s, tone="quiet").pack(side="right", padx=gap)
         ui.button(toolbar, "復原", self._undo_layer_edit, s, glyph="undo",
                   tone="quiet").pack(side="left", padx=gap)
         tk.Frame(img_card, bg=ui.LINE, height=1).pack(fill="x")
@@ -1293,6 +1303,9 @@ class HistoryWindow:
         if ctrl_held and keysym.lower() == "c":
             self._copy_selected_image()
             return "break"
+        if ctrl_held and keysym.lower() == "t":
+            self._pin_selected_image()
+            return "break"
         if keysym == "space" and not typing:
             self._space_pan_held = True
             self.editor_canvas.configure(cursor="hand2")
@@ -1363,6 +1376,58 @@ class HistoryWindow:
             logger.exception("複製圖片發生例外")
             self._flash_status(f"複製失敗: {exc}", is_error=True)
             return False
+
+    def _rendered_selected_image(self) -> Image.Image | None:
+        if self._selected_capture_idx is None:
+            return None
+        cap = self.captures[self._selected_capture_idx]
+        if self._base_img is not None:
+            return self._session.render_onto_image(self._base_img)
+        with Image.open(cap.png_path) as im:
+            return im.convert("RGB")
+
+    def _pin_selected_image(self) -> PinWindow | None:
+        """把目前這張（含標註）釘在桌面最上層，切到其他軟體時可以對照著看。"""
+        if self._selected_capture_idx is None:
+            return None
+        if self._edit.typing is not None:
+            self._edit.commit_typing()
+            self._apply()
+        cap = self.captures[self._selected_capture_idx]
+        try:
+            image = self._rendered_selected_image()
+        except OSError as exc:
+            self._flash_status(f"釘選失敗: {exc}", is_error=True)
+            return None
+        if image is None:
+            return None
+        if self.on_pin:
+            pin = self.on_pin(image, cap.stem)
+        else:
+            pin = PinWindow(self.root, image, cap.stem,
+                            on_close=lambda p: p in self.pins and self.pins.remove(p))
+            self.pins.append(pin)
+        self._flash_status("已釘選到桌面最上層（雙擊或 Esc 關閉，滾輪縮放）")
+        return pin if isinstance(pin, PinWindow) else None
+
+    def _capture_menu_items(self) -> list[tuple[str, str]]:
+        delay = self.config.delay_seconds()
+        delays = sorted({3, 5, 10, delay})
+        return [("擷取目前視窗", "capture_window"), ("擷取整個螢幕", "capture_screen"),
+                ("重複上次框選範圍", "capture_repeat")] + \
+               [(f"{sec} 秒後擷圖（抓選單）", f"capture_delay:{sec}") for sec in delays]
+
+    def _show_capture_menu(self) -> None:
+        if not self.on_command:
+            return
+        menu = tk.Menu(self.win, tearoff=False)
+        for label, cmd in self._capture_menu_items():
+            menu.add_command(label=label, command=lambda c=cmd: self.on_command and self.on_command(c))
+        btn = self._capture_menu_btn
+        try:
+            menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+        finally:
+            menu.grab_release()
 
     def _copy_selected_text(self) -> bool:
         txt = self.text_box.get("1.0", "end-1c").strip()

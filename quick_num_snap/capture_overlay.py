@@ -34,6 +34,8 @@ class CaptureResult:
     copied_to_clipboard: bool
     annotation_count: int
     ocr_done: threading.Event | None = None
+    # 這次擷取的範圍（虛擬桌面實體像素 left, top, right, bottom），供「重複上次框選範圍」使用
+    region: tuple[int, int, int, int] | None = None
 
 
 class OcrSaveCoordinator:
@@ -100,7 +102,10 @@ class CaptureOverlay:
         ocr_worker: WindowsOcrWorker,
         on_complete: Callable[[CaptureResult | None], None] | None = None,
         on_late_ocr: Callable[[Path, str], None] | None = None,
+        region: tuple[int, int, int, int] | None = None,
     ) -> None:
+        """region：直接使用這個範圍（虛擬桌面實體像素 left, top, right, bottom）跳過框選，
+        用於擷取視窗、整個螢幕與重複上次範圍；畫面與按 PrintScreen 時完全相同。"""
         self.root = root
         self.config = config
         self.ocr_worker = ocr_worker
@@ -155,6 +160,18 @@ class CaptureOverlay:
 
         self.top = tk.Toplevel(self.root)
         self._build_window()
+        preset = self._clamp_to_canvas(region) if region is not None else None
+        if preset is not None:
+            self._enter_annotation_phase(*preset)
+
+    def _clamp_to_canvas(self, region: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
+        """絕對座標轉成畫布座標並裁到目前的虛擬桌面；螢幕配置改變後範圍已不存在時回傳 None（改為一般框選）。"""
+        l, t, r, b = region
+        x1, y1 = max(0, l - self.vx), max(0, t - self.vy)
+        x2, y2 = min(self.vw, r - self.vx), min(self.vh, b - self.vy)
+        if x2 - x1 < 10 or y2 - y1 < 10:
+            return None
+        return x1, y1, x2, y2
 
     def _build_window(self) -> None:
         self.top.withdraw()
@@ -785,6 +802,8 @@ class CaptureOverlay:
             copied_to_clipboard=copied,
             annotation_count=len(self.session.items),
             ocr_done=self._ocr_done if not self._ocr_coord.user_edited else None,
+            region=(self.region[0] + self.vx, self.region[1] + self.vy,
+                    self.region[2] + self.vx, self.region[3] + self.vy) if self.region else None,
         )
         self._close_window()
         if self.on_complete:

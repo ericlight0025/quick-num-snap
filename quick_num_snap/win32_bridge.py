@@ -191,17 +191,30 @@ TPM_LEFTALIGN = 0x0000
 TPM_BOTTOMALIGN = 0x0020
 TPM_RIGHTBUTTON = 0x0002
 MF_STRING = 0x0000
+MF_POPUP = 0x0010
 MF_SEPARATOR = 0x0800
 
 ID_TRAY_CAPTURE = 1001
 ID_TRAY_HISTORY = 1002
 ID_TRAY_OPEN_DIR = 1003
 ID_TRAY_EXIT = 1004
+ID_TRAY_WINDOW = 1005
+ID_TRAY_SCREEN = 1006
+ID_TRAY_REPEAT = 1007
+ID_TRAY_PIN_LATEST = 1008
+ID_TRAY_CANCEL_DELAY = 1009
+ID_TRAY_DELAY_BASE = 1100  # 1100 + 秒數：延遲擷圖
+TRAY_DELAY_CHOICES = (3, 5, 10)
 TIMER_TRAY_SINGLE_CLICK = 1
 
 HOTKEY_ID_PRTSC = 1
 HOTKEY_ID_CTRL_PRTSC = 2
 HOTKEY_ID_BACKUP = 3
+# 額外擷圖方式的選用熱鍵（預設全部不綁定）。WM_HOTKEY 的 wParam 是註冊時的編號。
+HOTKEY_ID_COMMANDS = {4: "capture_window", 5: "capture_screen", 6: "capture_repeat", 7: "capture_delay"}
+
+# 擷圖類指令：擷圖進行中（含延遲倒數）一律忽略，避免疊出第二個擷圖畫面。
+CAPTURE_COMMANDS = ("capture", "capture_window", "capture_screen", "capture_repeat", "capture_delay")
 
 ERROR_ALREADY_EXISTS = 183
 SMTO_ABORTIFHUNG = 0x0002
@@ -286,6 +299,102 @@ def monitor_bounds(
         if r > l and b > t:
             return l, t, r, b
     return desktop
+
+
+def cursor_position() -> tuple[int, int] | None:
+    """滑鼠游標的實體像素座標（虛擬桌面座標系）。"""
+    pt = wintypes.POINT()
+    if user32.GetCursorPos(ctypes.byref(pt)):
+        return int(pt.x), int(pt.y)
+    return None
+
+
+# 這些是系統殼層的視窗（工作列、桌面、通知區溢位、開始功能表），擷取「目前視窗」時要略過。
+_SHELL_WINDOW_CLASSES = frozenset({
+    "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland", "Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow",
+})
+
+
+def _window_frame_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """視窗在畫面上看得到的範圍（實體像素）。DWM 範圍不含 Windows 10/11 的隱形縮放邊框。"""
+    rect = wintypes.RECT()
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        # DWMWA_EXTENDED_FRAME_BOUNDS = 9；本程式開了 Per-Monitor DPI V2，回傳的就是實體像素
+        ok = dwmapi.DwmGetWindowAttribute(wintypes.HWND(hwnd), 9, ctypes.byref(rect), ctypes.sizeof(rect)) == 0
+    except Exception:
+        ok = False
+    if not ok:
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            return None
+    if rect.right - rect.left < 10 or rect.bottom - rect.top < 10:
+        return None
+    return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
+def _is_capturable_window(hwnd: int, own_pid: int) -> bool:
+    h = wintypes.HWND(hwnd)
+    if not user32.IsWindowVisible(h) or user32.IsIconic(h):
+        return False
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+    if pid.value == own_pid:
+        return False  # 本程式自己的編輯器、釘選圖與系統匣視窗
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    if user32.GetWindowLongW(h, -20) & 0x00000080:  # GWL_EXSTYLE / WS_EX_TOOLWINDOW
+        return False
+    name = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(h, name, len(name))
+    if name.value in _SHELL_WINDOW_CLASSES:
+        return False
+    cloaked = wintypes.DWORD()
+    try:
+        # DWMWA_CLOAKED = 14：其他虛擬桌面或背景 UWP 視窗
+        if ctypes.windll.dwmapi.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 \
+                and cloaked.value:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def active_window_rect() -> tuple[int, int, int, int] | None:
+    """
+    要擷取的「目前視窗」範圍（實體像素，left, top, right, bottom）。
+    用熱鍵觸發時就是前景視窗；從系統匣選單觸發時前景是工作列，改取 Z 順序最上面的一般應用程式視窗。
+    找不到時回傳 None，由呼叫端改用一般框選。
+    """
+    own_pid = int(kernel32.GetCurrentProcessId())
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetTopWindow.argtypes = [wintypes.HWND]
+    user32.GetTopWindow.restype = wintypes.HWND
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+
+    fg = user32.GetForegroundWindow()
+    if fg:
+        fg = user32.GetAncestor(fg, 2) or fg  # GA_ROOT
+        if _is_capturable_window(fg, own_pid):
+            return _window_frame_rect(fg)
+    hwnd = user32.GetTopWindow(None)
+    for _ in range(4096):  # 防呆：Z 順序在走訪期間變動也不會無限迴圈
+        if not hwnd:
+            break
+        if _is_capturable_window(hwnd, own_pid):
+            rect = _window_frame_rect(hwnd)
+            if rect is not None:
+                return rect
+        hwnd = user32.GetWindow(hwnd, 2)  # GW_HWNDNEXT
+    return None
 
 
 def set_ime_enabled(hwnd: int, enabled: bool) -> None:
@@ -551,8 +660,8 @@ class ICONINFO(ctypes.Structure):
     ]
 
 
-def _create_tray_hicon() -> wintypes.HICON:
-    """動態繪製鮮明紅底白字『1』圓角系統匣圖示，失敗時退回系統預設圖示。"""
+def _create_tray_hicon(label: str = "1") -> wintypes.HICON:
+    """動態繪製鮮明紅底白字圓角系統匣圖示（平時是『1』，延遲擷圖時顯示倒數秒數），失敗時退回系統預設圖示。"""
     try:
         size = 32
         hi = 128
@@ -560,12 +669,12 @@ def _create_tray_hicon() -> wintypes.HICON:
         d = ImageDraw.Draw(img)
         d.rounded_rectangle((8, 8, hi - 8, hi - 8), radius=28, fill=(229, 57, 53, 255), outline=(255, 255, 255, 255), width=8)
         try:
-            f = ImageFont.truetype(r"C:\Windows\Fonts\segoeuib.ttf", 76)
+            f = ImageFont.truetype(r"C:\Windows\Fonts\segoeuib.ttf", 76 if len(label) < 2 else 58)
         except Exception:
             f = ImageFont.load_default()
-        bbox = d.textbbox((0, 0), "1", font=f)
+        bbox = d.textbbox((0, 0), label, font=f)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        d.text(((hi - tw) / 2 - bbox[0], (hi - th) / 2 - bbox[1]), "1", font=f, fill=(255, 255, 255, 255))
+        d.text(((hi - tw) / 2 - bbox[0], (hi - th) / 2 - bbox[1]), label, font=f, fill=(255, 255, 255, 255))
         small = img.resize((size, size), Image.Resampling.LANCZOS)
 
         # RGBA -> BGRA
@@ -693,11 +802,17 @@ class Win32TrayAndHotkeyHost:
         use_print_screen: bool = True,
         backup_hotkey: str = "Ctrl+Shift+S",
         is_busy_fn: Callable[[], bool] | None = None,
+        command_hotkeys: dict[str, str] | None = None,
     ) -> None:
         self.command_queue = command_queue
         self.use_print_screen = use_print_screen
         self.backup_hotkey = backup_hotkey
         self.is_busy_fn = is_busy_fn or (lambda: False)
+        # 指令名稱 → 熱鍵字串，例如 {"capture_window": "Ctrl+Alt+W"}；空字串代表不綁定
+        self.command_hotkeys = dict(command_hotkeys or {})
+        self.failed_hotkeys: list[str] = []
+        self._countdown: int | None = None
+        self._icon_cache: dict[str, wintypes.HICON] = {}
 
         self._hwnd: wintypes.HWND | None = None
         self._hicon: wintypes.HICON | None = None
@@ -715,7 +830,37 @@ class Win32TrayAndHotkeyHost:
         self._started_event.wait(timeout=2.5)
 
     def _emit(self, cmd: str) -> None:
+        if cmd.split(":")[0] in CAPTURE_COMMANDS and self.is_busy_fn():
+            return
         self.command_queue.put(cmd)
+
+    def _icon(self, label: str) -> wintypes.HICON:
+        if label not in self._icon_cache:
+            self._icon_cache[label] = _create_tray_hicon(label)
+        return self._icon_cache[label]
+
+    def set_countdown(self, seconds: int | None) -> None:
+        """延遲擷圖倒數時把系統匣圖示換成剩餘秒數；None 恢復原本圖示。不開任何視窗，才不會關掉使用者打開的選單。"""
+        self._countdown = seconds
+        if not self._hwnd or not self._nid:
+            return
+        try:
+            label = "1" if seconds is None else str(seconds)
+            self._nid.uFlags = NIF_ICON | NIF_TIP
+            self._nid.hIcon = self._icon(label)
+            tip = self._default_tip() if seconds is None else f"Quick Num Snap — {seconds} 秒後擷圖（右鍵可取消）"
+            self._nid.szTip = tip[:127]
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._nid))
+        except Exception:
+            pass
+
+    def _default_tip(self) -> str:
+        extra_hk = f"（備援 {self.backup_hotkey}）" if self.backup_hotkey else ""
+        return f"Quick Num Snap — 按 PrintScreen 擷圖標號+文字辨識{extra_hk}"
+
+    def _hotkey_label(self, cmd: str) -> str:
+        spec = (self.command_hotkeys.get(cmd) or "").strip()
+        return f"\t{spec}" if spec and cmd not in self.failed_hotkeys else ""
 
     def show_balloon(self, title: str, message: str) -> None:
         if not self._hwnd or not self._nid:
@@ -735,6 +880,20 @@ class Win32TrayAndHotkeyHost:
             return
         try:
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_CAPTURE, "立即擷圖 (PrintScreen)")
+            user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_WINDOW, "擷取目前視窗" + self._hotkey_label("capture_window"))
+            user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_SCREEN, "擷取整個螢幕" + self._hotkey_label("capture_screen"))
+            user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_REPEAT, "重複上次框選範圍" + self._hotkey_label("capture_repeat"))
+            if self._countdown is not None:
+                user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_CANCEL_DELAY, f"取消延遲擷圖（剩 {self._countdown} 秒）")
+            else:
+                delay_menu = user32.CreatePopupMenu()
+                if delay_menu:
+                    for sec in TRAY_DELAY_CHOICES:
+                        user32.AppendMenuW(delay_menu, MF_STRING, ID_TRAY_DELAY_BASE + sec, f"{sec} 秒後擷圖")
+                    # 子選單隨主選單一起由 DestroyMenu 釋放
+                    user32.AppendMenuW(hmenu, MF_POPUP, delay_menu, "延遲擷圖（方便抓選單）")
+            user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_PIN_LATEST, "釘選最新擷圖到桌面最上層")
+            user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_HISTORY, "檢視暫存圖文紀錄")
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_OPEN_DIR, "開啟暫存資料夾 (captures)")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
@@ -767,12 +926,10 @@ class Win32TrayAndHotkeyHost:
         def _wnd_proc(hwnd: wintypes.HWND, msg: int, wparam: int, lparam: int) -> int:
             nonlocal ignore_next_up
             if msg == WM_HOTKEY:
-                if not self.is_busy_fn():
-                    self._emit("capture")
+                self._emit(HOTKEY_ID_COMMANDS.get(int(wparam), "capture"))
                 return 0
             if msg == WM_TRIGGER_CAPTURE:
-                if not self.is_busy_fn():
-                    self._emit("capture")
+                self._emit("capture")
                 return 0
             if msg == WM_OPEN_HISTORY:
                 self._emit("history")
@@ -795,14 +952,17 @@ class Win32TrayAndHotkeyHost:
                 return 0
             if msg == WM_TIMER and wparam == TIMER_TRAY_SINGLE_CLICK:
                 user32.KillTimer(hwnd, TIMER_TRAY_SINGLE_CLICK)
-                if not self.is_busy_fn():
-                    self._emit("capture")
+                self._emit("capture")
                 return 0
             if msg == WM_COMMAND:
                 cmd_id = wparam & 0xFFFF
-                if cmd_id == ID_TRAY_CAPTURE:
-                    if not self.is_busy_fn():
-                        self._emit("capture")
+                simple = {ID_TRAY_CAPTURE: "capture", ID_TRAY_WINDOW: "capture_window",
+                          ID_TRAY_SCREEN: "capture_screen", ID_TRAY_REPEAT: "capture_repeat",
+                          ID_TRAY_PIN_LATEST: "pin_latest", ID_TRAY_CANCEL_DELAY: "cancel_delay"}
+                if cmd_id in simple:
+                    self._emit(simple[cmd_id])
+                elif ID_TRAY_DELAY_BASE < cmd_id <= ID_TRAY_DELAY_BASE + 60:
+                    self._emit(f"capture_delay:{cmd_id - ID_TRAY_DELAY_BASE}")
                 elif cmd_id == ID_TRAY_HISTORY:
                     self._emit("history")
                 elif cmd_id == ID_TRAY_OPEN_DIR:
@@ -840,7 +1000,7 @@ class Win32TrayAndHotkeyHost:
             None,
         )
         self._hwnd = hwnd
-        self._hicon = _create_tray_hicon()
+        self._hicon = self._icon("1")
 
         # 加入右下角系統匣圖示
         nid = NOTIFYICONDATAW()
@@ -850,9 +1010,7 @@ class Win32TrayAndHotkeyHost:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = self._hicon
-        extra_hk = f"（備援 {self.backup_hotkey}）" if self.backup_hotkey else ""
-        tip = f"Quick Num Snap — 按 PrintScreen 擷圖標號+文字辨識{extra_hk}"
-        nid.szTip = tip[:127]
+        nid.szTip = self._default_tip()[:127]
         self._nid = nid
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
 
@@ -878,6 +1036,10 @@ class Win32TrayAndHotkeyHost:
         if parsed_backup:
             b_mods, b_vk = parsed_backup
             user32.RegisterHotKey(hwnd, HOTKEY_ID_BACKUP, b_mods, b_vk)
+        for hk_id, cmd in HOTKEY_ID_COMMANDS.items():
+            parsed = parse_hotkey_spec(self.command_hotkeys.get(cmd, ""))
+            if parsed and not user32.RegisterHotKey(hwnd, hk_id, parsed[0], parsed[1]):
+                self.failed_hotkeys.append(cmd)  # 已被其他程式佔用：選單不顯示這組熱鍵
 
         self._started_event.set()
 
@@ -893,6 +1055,8 @@ class Win32TrayAndHotkeyHost:
         user32.UnregisterHotKey(hwnd, HOTKEY_ID_PRTSC)
         user32.UnregisterHotKey(hwnd, HOTKEY_ID_CTRL_PRTSC)
         user32.UnregisterHotKey(hwnd, HOTKEY_ID_BACKUP)
+        for hk_id in HOTKEY_ID_COMMANDS:
+            user32.UnregisterHotKey(hwnd, hk_id)
         if self._nid:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
         # 不解除註冊的話，同一程序再次啟動會沿用這次的（已失效的）視窗程序

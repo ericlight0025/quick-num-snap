@@ -513,3 +513,31 @@ def list_recent_captures(temp_dir: Path, limit: int = 50) -> list[SavedCapture]:
             )
         )
     return results
+
+
+# ---------------- 重複上次框選範圍 ----------------
+LAST_REGION_FILE = "last_region.json"
+
+
+def save_last_region(temp_dir: Path, region: tuple[int, int, int, int]) -> None:
+    """記住最後一次暫存的擷圖範圍（虛擬桌面實體像素 left, top, right, bottom），重新啟動後仍可重複使用。"""
+    try:
+        _atomic_text(_layers_dir(temp_dir) / LAST_REGION_FILE,
+                     json.dumps({"region": [int(v) for v in region]}))
+    except OSError as exc:
+        logger.warning("記錄上次框選範圍失敗：%s", exc)
+
+
+def load_last_region(temp_dir: Path) -> tuple[int, int, int, int] | None:
+    path = temp_dir / LAYERS_SUBDIR / LAST_REGION_FILE
+    try:
+        values = json.loads(path.read_text(encoding="utf-8"))["region"]
+        l, t, r, b = (int(v) for v in values)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning("讀取上次框選範圍失敗：%s", exc)
+        return None
+    if r - l < 10 or b - t < 10:
+        return None
+    return l, t, r, b
