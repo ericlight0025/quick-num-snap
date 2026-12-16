@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 from collections import deque
 from dataclasses import dataclass
 import json
@@ -411,12 +412,21 @@ class WindowsOcrWorker:
 
         threading.Thread(target=_warmup, daemon=True, name="WinOcrWarmup").start()
 
+    @staticmethod
+    def _powershell_path() -> Path:
+        # 只由 Windows 系統目錄啟動，不搜尋 EXE 所在目錄或目前工作目錄。
+        buf = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+        if not 0 < length < len(buf):
+            raise OSError("無法取得 Windows 系統目錄")
+        return Path(buf.value) / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+
     def _build_worker_command(self) -> list[str]:
         if self._worker_cmd_override is not None:
             return list(self._worker_cmd_override)
         encoded_cmd = base64.b64encode(_PS_OCR_WORKER_SCRIPT.encode("utf-16-le")).decode("ascii")
         return [
-            "powershell.exe",
+            str(self._powershell_path()),
             "-NoProfile",
             "-NoLogo",
             "-NonInteractive",
@@ -500,23 +510,12 @@ class WindowsOcrWorker:
             return OcrOutcome(ok=True, text="", elapsed_ms=0, line_count=0)
 
         eff_timeout = max(0.2, float(timeout_sec if timeout_sec is not None else self.request_timeout_sec))
-        prepared = prepare_image_for_ocr(image, upscale_min_height=self.upscale_min_height)
-        tmp_file = tempfile.NamedTemporaryFile(prefix="qns_ocr_", suffix=".png", delete=False)
-        tmp_path = Path(tmp_file.name)
-        tmp_file.close()
-
+        # 尚未取得請求鎖時不建立含有畫面的暫存檔。
+        if not self._req_lock.acquire(timeout=eff_timeout):
+            return OcrOutcome(False, "", int((time.perf_counter() - t0) * 1000), 0,
+                              error=f"等待前次 OCR 佇列逾時（>{eff_timeout:.1f}s）")
+        tmp_path = None
         try:
-            prepared.save(tmp_path, format="PNG", compress_level=1)
-
-            if not self._req_lock.acquire(timeout=eff_timeout):
-                return OcrOutcome(
-                    ok=False,
-                    text="",
-                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                    line_count=0,
-                    error=f"等待前次 OCR 佇列逾時（>{eff_timeout:.1f}s）",
-                )
-
             try:
                 handle, start_err = self._get_or_spawn_handle_locked()
                 if handle is None or handle.proc.stdin is None:
@@ -528,6 +527,10 @@ class WindowsOcrWorker:
                         error=start_err or "無法啟動 Windows.Media.Ocr 背景服務",
                     )
 
+                prepared = prepare_image_for_ocr(image, upscale_min_height=self.upscale_min_height)
+                with tempfile.NamedTemporaryFile(prefix="qns_ocr_", suffix=".png", delete=False) as tmp:
+                    tmp_path = Path(tmp.name)
+                    prepared.save(tmp, format="PNG", compress_level=1)
                 payload = json.dumps({"path": str(tmp_path)}, ensure_ascii=False)
                 try:
                     handle.proc.stdin.write(payload + "\n")
@@ -608,10 +611,16 @@ class WindowsOcrWorker:
                 error=str(exc),
             )
         finally:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            if tmp_path is not None:
+                for delay in (0, 0.05, 0.2):
+                    try:
+                        if delay:
+                            time.sleep(delay)
+                        tmp_path.unlink(missing_ok=True)
+                        break
+                    except OSError:
+                        if delay == 0.2:
+                            logger.warning("OCR 暫存圖片清理失敗，請檢查系統暫存資料夾")
 
     def recognize_async(
         self,
@@ -634,7 +643,7 @@ class WindowsOcrWorker:
             finally:
                 done_event.set()
 
-        threading.Thread(target=_job, daemon=True, name="WinOcrRecognize").start()
+        threading.Thread(target=_job, daemon=False, name="WinOcrRecognize").start()
         return done_event
 
     def close(self) -> None:

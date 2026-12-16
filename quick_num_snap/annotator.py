@@ -440,7 +440,7 @@ class AnnotationSession:
 
     def hit_test(self, x: float, y: float) -> int | None:
         """由最上層往下層檢查滑鼠是否點在既有圖層上（筆畫採精準線段距離判定，不誤判中空圓圈內部）。"""
-        for idx in range(len(self.items) - 1, -1, -1):
+        for idx in reversed(self.ordered_indices_for_render()):
             item = self.items[idx]
             if item.is_stroke():
                 pts = item.points or [(item.x, item.y)]

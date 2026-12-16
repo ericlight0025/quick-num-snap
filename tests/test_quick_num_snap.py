@@ -37,6 +37,185 @@ from quick_num_snap.win32_bridge import (
 )
 
 
+class TestSafetyRegression(unittest.TestCase):
+    """以真實暫存檔測試晚到的回呼、改名與清理，不讀取使用者的 captures。"""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.image = Image.new("RGB", (120, 80), "red")
+
+    def save(self, name, text="", **options):
+        return save_capture_pair(self.image, text, self.folder, custom_stem=name, **options)
+
+    def pending(self, cap):
+        coord = OcrSaveCoordinator()
+        coord.bind_saved_path_or_flush(cap.txt_path, "", None)
+        return coord
+
+    def test_saved_user_text_wins_even_if_cleared(self):
+        for name, text in (("A", "已校正"), ("B", "")):
+            cap = self.save(name)
+            coord = self.pending(cap)
+            update_capture_text(cap.txt_path, text)
+            self.assertIsNone(coord.on_ocr_completed("晚到"))
+            self.assertEqual(cap.txt_path.read_text(encoding="utf-8"), text)
+
+    def test_pending_ocr_tracks_multiple_renames_and_name_reuse(self):
+        from quick_num_snap.storage import rename_capture
+
+        cap = self.save("A")
+        coord = self.pending(cap)
+        moved = rename_capture(rename_capture(cap, "B"), "C")
+        other = self.save("A", "不同的圖片")
+        self.assertEqual(coord.on_ocr_completed("原圖內容"), moved.txt_path)
+        self.assertEqual(moved.txt_path.read_text(encoding="utf-8"), "原圖內容")
+        self.assertEqual(other.txt_path.read_text(encoding="utf-8"), "不同的圖片")
+
+    def test_rename_failure_rolls_back_and_keeps_ocr_target(self):
+        from quick_num_snap.storage import rename_capture
+
+        cap = self.save("A")
+        coord = self.pending(cap)
+        original = Path.rename
+
+        def locked(source, dest):
+            if source == cap.txt_path:
+                raise PermissionError("文字檔被鎖定")
+            return original(source, dest)
+
+        with patch.object(Path, "rename", locked), self.assertRaises(PermissionError):
+            rename_capture(cap, "B")
+        self.assertFalse((self.folder / "B.png").exists())
+        self.assertTrue(cap.png_path.is_file())
+        self.assertEqual(coord.on_ocr_completed("原圖內容"), cap.txt_path)
+
+    def test_rename_during_ocr_write_keeps_pair_together(self):
+        import quick_num_snap.storage as storage
+        from concurrent.futures import ThreadPoolExecutor
+
+        cap = self.save("A")
+        coord = self.pending(cap)
+        entered, resume = threading.Event(), threading.Event()
+        original = storage.update_capture_text
+
+        def pause_before_write(path, text):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            original(path, text)
+
+        with patch.object(storage, "update_capture_text", pause_before_write), ThreadPoolExecutor(2) as pool:
+            writer = pool.submit(coord.on_ocr_completed, "辨識完成")
+            self.assertTrue(entered.wait(5))
+            rename = pool.submit(storage.rename_capture, cap, "B")
+            resume.set()
+            writer.result(timeout=5)
+            moved = rename.result(timeout=5)
+        self.assertFalse(cap.txt_path.exists())
+        self.assertEqual(moved.txt_path.read_text(encoding="utf-8"), "辨識完成")
+
+    def test_cleanup_preserves_foreign_files_and_cancels_ocr(self):
+        foreign = self.folder / "snap_20000101_000000_000.png"
+        self.image.save(foreign)
+        foreign.with_suffix(".txt").write_text("private")
+        (self.folder / "latest.txt").write_text("mine")
+        self.image.save(self.folder / "photo.png")
+        old = self.save("snap_20200101_000000_000")
+        coord = self.pending(old)
+        self.save("snap_20210101_000000_000", max_items=1)
+        self.assertIsNone(coord.on_ocr_completed("已清理"))
+        self.assertFalse(old.png_path.exists() or old.txt_path.exists())
+        self.assertTrue(foreign.exists())
+        self.assertEqual(foreign.with_suffix(".txt").read_text(), "private")
+        self.assertEqual((self.folder / "latest.txt").read_text(), "mine")
+        list_recent_captures(self.folder)
+        self.assertFalse((self.folder / "photo.txt").exists())
+
+    def test_replaced_photo_not_pruned_and_orphan_layers_not_reused(self):
+        from quick_num_snap.storage import rename_capture
+
+        cap = self.save("snap_20200101_000000_000")
+        Image.new("RGB", (80, 60), "blue").save(cap.png_path)
+        self.save("snap_20210101_000000_000", max_items=1)
+        self.assertTrue(cap.png_path.exists())
+        self.image.save(raw_image_path_for(self.folder, "舊圖"))
+        other = self.save("舊圖")
+        self.assertNotEqual(other.stem, "舊圖")
+        with self.assertRaises(FileExistsError):
+            rename_capture(other, "舊圖")
+
+    def test_legacy_latest_and_history_survive_upgrade(self):
+        legacy = self.folder / "snap_20200101_000000_000.png"
+        self.image.save(legacy)
+        legacy.with_suffix(".txt").write_text("legacy")
+        (self.folder / "latest.txt").write_text("legacy")
+        self.save("new", "new", max_items=1)
+        self.assertEqual((self.folder / "latest.txt").read_text(), "new")
+        self.assertEqual(len(list_recent_captures(self.folder)), 2)
+
+    def test_hit_order_matches_render_order(self):
+        session = AnnotationSession()
+        session.add_badge(50, 50)
+        session.add_stroke("highlighter", [(10, 50), (90, 50)])
+        self.assertEqual(session.hit_test(50, 50), session.ordered_indices_for_render()[-1])
+
+    def test_missing_release_recovers_and_respects_modifiers(self):
+        from quick_num_snap import win32_bridge as bridge
+
+        state = bridge._PrintScreenState()
+        with patch.object(bridge, "user32") as api:
+            api.GetAsyncKeyState.return_value = 0
+            api.PostMessageW.return_value = 1
+            self.assertTrue(state.handle(1, bridge.WM_KEYDOWN, 1))
+            self.assertTrue(state.handle(1, bridge.WM_KEYDOWN, 200))
+            self.assertEqual(api.PostMessageW.call_count, 1)
+            self.assertTrue(state.handle(1, bridge.WM_KEYDOWN, 2000))
+            self.assertEqual(api.PostMessageW.call_count, 2)
+            self.assertTrue(state.handle(1, 0x101, 2010))
+            for modifier in bridge.VK_MODIFIERS:
+                api.GetAsyncKeyState.side_effect = lambda key: 0x8000 if key == modifier else 0
+                self.assertFalse(state.handle(1, bridge.WM_KEYDOWN, 3000))
+                self.assertFalse(state.handle(1, 0x101, 3010))
+
+    def test_blocked_ipc_and_old_editor_never_report_success(self):
+        from quick_num_snap import win32_bridge as bridge
+
+        with patch.object(bridge, "user32") as api, patch.object(bridge, "_resident_has_editor", return_value=True):
+            api.FindWindowW.return_value = 1
+            api.PostMessageW.return_value = 0
+            self.assertFalse(bridge.signal_existing_instance_capture())
+            self.assertFalse(bridge.signal_existing_instance_history())
+            api.PostMessageW.reset_mock()
+            api.SendMessageTimeoutW.return_value = 1
+            with self.assertRaises(RuntimeError):
+                bridge.replace_older_instance()
+            api.PostMessageW.assert_not_called()
+
+    def test_existing_mutex_does_not_start_second_tray(self):
+        from quick_num_snap import __main__ as app
+        from unittest.mock import Mock
+
+        existing, guard = Mock(already_running=True), Mock(already_running=False)
+        with (patch.object(app, "SingleInstanceMutex", side_effect=[existing, guard]),
+              patch.object(app, "setup_logging"), patch.object(app, "enable_per_monitor_dpi_awareness"),
+              patch.object(app, "load_config", return_value=AppConfig()),
+              patch.object(app, "replace_older_instance", return_value=False),
+              patch.object(app, "signal_existing_instance_capture", side_effect=[False, True]),
+              patch.object(app, "QuickNumSnapApp") as launch):
+            self.assertEqual(app.main([]), 0)
+            launch.assert_not_called()
+            existing.close.assert_called_once()
+            guard.close.assert_called_once()
+
+    def test_ocr_queue_timeout_does_not_write_screenshot(self):
+        worker = WindowsOcrWorker()
+        self.addCleanup(worker.close)
+        with worker._req_lock, patch("quick_num_snap.ocr_engine.tempfile.NamedTemporaryFile") as create:
+            self.assertFalse(worker.recognize_image(self.image, timeout_sec=0.2).ok)
+            create.assert_not_called()
+
+
 class TestVersion(unittest.TestCase):
     def test_version_numbers_match(self) -> None:
         """合併到 main 時依 pyproject.toml 的版號發佈、升級時依 __version__ 判斷新舊，兩者不可脫節。"""

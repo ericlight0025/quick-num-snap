@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import queue
 import sys
+import time
 import tkinter as tk
+from tkinter import messagebox
 import traceback
 from types import TracebackType
 
@@ -117,6 +119,8 @@ class QuickNumSnapApp:
                     return
         except queue.Empty:
             pass
+        except OSError as exc:
+            messagebox.showerror("Quick Num Snap", f"無法完成操作，請檢查檔案或權限。\n{exc}")
         self.root.after(40, self._poll_commands)
 
     def trigger_capture(self) -> None:
@@ -124,6 +128,9 @@ class QuickNumSnapApp:
             return
 
         # 若編輯視窗目前開著，先暫時隱藏 150ms 再擷取螢幕，避免拍到視窗本身
+        if self._history_win is not None and self._history_win.win.winfo_exists():
+            # 在新圖寫入並清理舊圖之前存好舊編輯，不可覆寫新擷圖的剪貼簿。
+            self._history_win.flush_pending_edits()
         if self._history_win is not None and self._history_win.is_visible():
             self._editor_was_visible_before_capture = True
             self._capture_pending = True
@@ -232,16 +239,46 @@ def main(argv: list[str] | None = None) -> int:
         app.start()
         return 0
 
+    # 建立 mutex 與系統匣視窗之間有啟動空窗。既有 mutex 一律視為有人啟動，
+    # 不因暫時找不到視窗、權限不足或訊息傳送失敗而再啟動第二份常駐程式。
+    try:
+        mutex = SingleInstanceMutex()
+    except OSError as exc:
+        messagebox.showerror("Quick Num Snap", f"無法取得啟動鎖，請確認常駐程式的執行權限。\n{exc}")
+        return 1
+    if mutex.already_running:
+        taking_over = False
+        guard = None
+        try:
+            guard = SingleInstanceMutex("Local\\QuickNumSnap_Starting")
+            if guard.already_running:
+                return 0
+            deadline = time.monotonic() + 4
+            while True:
+                if args.history:
+                    if signal_existing_instance_history():
+                        return 0
+                elif replace_older_instance():
+                    taking_over = True
+                    break
+                elif signal_existing_instance_capture():
+                    return 0
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("無法連線到常駐程式，請確認執行權限或稍後重試。")
+                time.sleep(0.1)
+        except (RuntimeError, OSError) as exc:
+            messagebox.showerror("Quick Num Snap", str(exc))
+            return 1
+        finally:
+            if guard:
+                guard.close()
+            if not taking_over:
+                mutex.close()
+
     if args.history:
-        if signal_existing_instance_history():
-            return 0
+        mutex.close()
         app = QuickNumSnapApp(config=config, mode="history")
         app.start()
-        return 0
-
-    mutex = SingleInstanceMutex()
-    if mutex.already_running and not replace_older_instance() and signal_existing_instance_capture():
-        mutex.close()
         return 0
 
     show_on_start = True if args.show else (False if args.silent else config.show_window_on_start)

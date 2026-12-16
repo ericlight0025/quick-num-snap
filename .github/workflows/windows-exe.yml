@@ -30,12 +30,17 @@ jobs:
         shell: cmd
         run: build_exe.bat
       - name: 下載第一個公開版本（測試從舊版升級）
-        continue-on-error: true  # 舊版日後若從 Releases 移除，只略過升級情境
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release download v1.1.0 --pattern QuickNumSnap.exe --dir old
       - name: 用滑鼠鍵盤實際操作 EXE
-        run: python tests/smoke_exe.py dist/QuickNumSnap.exe smoke old/QuickNumSnap.exe
+        run: |
+          if (!(Test-Path old/QuickNumSnap.exe -PathType Leaf)) { throw "找不到升級測試用的舊版" }
+          $hash = (Get-FileHash dist/QuickNumSnap.exe -Algorithm SHA256).Hash
+          python tests/smoke_exe.py dist/QuickNumSnap.exe smoke old/QuickNumSnap.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash dist/QuickNumSnap.exe -Algorithm SHA256).Hash -ne $hash) { throw "驗收期間 EXE 已變更" }
+          "$hash  QuickNumSnap.exe" | Set-Content dist/QuickNumSnap.sha256 -Encoding ascii
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -44,7 +49,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: QuickNumSnap
-          path: dist/QuickNumSnap.exe
+          path: |
+            dist/QuickNumSnap.exe
+            dist/QuickNumSnap.sha256
           if-no-files-found: error
 
   release:
@@ -64,19 +71,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            tag=$GITHUB_REF_NAME
-          else
-            tag=v$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          set -euo pipefail
+          sha256sum --check QuickNumSnap.sha256
+          tag=v$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::標籤與程式版號不一致"
+            exit 1
           fi
           notes="下載 QuickNumSnap.exe，放在可寫入的資料夾後雙擊執行。適用於 Windows 10/11 64 位元，不需另外安裝 Python。程式啟動後會縮入系統匣，按 PrintScreen 擷圖。
 
-          從舊版更新：直接開啟新版即可，常駐中的舊版會自動結束。放在原本的資料夾，先前的擷圖紀錄才會保留。"
+          從舊版更新：請先儲存未完成的擷圖並結束舊版。放在原本的資料夾，先前的擷圖紀錄才會保留。"
 
           if ! gh release view "$tag" >/dev/null 2>&1; then
+            # --target 只在自動建立標籤時生效，既有標籤必須另行驗證。
+            refs=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")
+            if [[ -n "$refs" ]]; then
+              git fetch --no-tags origin "refs/tags/$tag"
+              [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$GITHUB_SHA" ]] || exit 1
+            fi
             gh release create "$tag" QuickNumSnap.exe --target "$GITHUB_SHA" --title "Quick Num Snap $tag" --notes "$notes" --generate-notes
-          elif [ "$GITHUB_REF_TYPE" = tag ]; then
-            gh release upload "$tag" QuickNumSnap.exe --clobber
           else
             echo "::notice::$tag 已經發佈過，這次不更新 EXE。要發佈新版請調高 pyproject.toml 與 quick_num_snap/__init__.py 的版號。"
           fi
