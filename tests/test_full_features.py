@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 import tempfile
 import tkinter as tk
 import unittest
@@ -104,6 +105,30 @@ class TestOverlayFeatures(UiTestCase):
         self.assertEqual(ov.region, (0, 0, 900, 700))
         ov._cancel()
 
+    def test_window_covers_monitors_left_of_and_above_primary(self) -> None:
+        """副螢幕在主螢幕左邊／上方時虛擬桌面原點是負的，擷圖畫面仍須準確蓋住。"""
+        worker = WindowsOcrWorker()
+        self.addCleanup(worker.close)
+        screen = Image.new("RGB", (900, 700), "white")
+        with patch("quick_num_snap.capture_overlay.grab_virtual_screen", return_value=(screen, (-300, -120, 900, 700))):
+            ov = CaptureOverlay(self.root, self.cfg, worker)
+        ov.top.update()
+        self.assertEqual((ov.top.winfo_rootx(), ov.top.winfo_rooty()), (-300, -120))
+        ov._cancel()
+
+    def test_switching_tool_mid_stroke_discards_unfinished_stroke(self) -> None:
+        ov = self.open()
+        c = ov.canvas
+        self.key(c, "p")
+        c.event_generate("<ButtonPress-1>", x=100, y=100)
+        c.event_generate("<B1-Motion>", x=150, y=150, state=BUTTON1)
+        self.key(c, "b")
+        c.event_generate("<ButtonRelease-1>", x=150, y=150, state=BUTTON1)
+        self.click(c, 300, 300)
+        self.drag(c, (300, 300), (350, 320))
+        self.assertEqual([(i.kind, i.x, i.y) for i in ov.session.items], [("badge", 300, 270)])
+        ov._cancel()
+
     def test_escape_and_right_click_cancel_without_saving(self) -> None:
         ov = self.open()
         self.key(ov.canvas, "Escape")
@@ -137,8 +162,14 @@ class TestOverlayFeatures(UiTestCase):
 
         self.key(c, "Delete")
         self.assertEqual([i.text for i in items], ["1", "3"])
+        # 復原要能一步步救回：刪除 → 縮放／微調／移動 → 新增
         self.key(c, "z", state=CTRL)
-        self.assertEqual([i.text for i in items], ["1"])
+        self.assertEqual([i.text for i in ov.session.items], ["1", "3", "2"])
+        for _ in range(5):  # 縮小、放大、Shift+下、右、拖曳
+            self.key(c, "z", state=CTRL)
+        self.assertEqual((ov.session.items[2].x, ov.session.items[2].y), (200, 200))
+        self.key(c, "z", "z", state=CTRL)  # 撤回新增的 2，再撤回先前的右鍵刪除
+        self.assertEqual([i.text for i in ov.session.items], ["1", "2", "3"])
         ov._cancel()
 
     def test_bracket_keys_resize_pointed_layer(self) -> None:
@@ -374,6 +405,62 @@ class TestEditorFeatures(UiTestCase):
         self.key(self.c, "4", "2")
         hw._on_card_click(1 - hw._selected_capture_idx)
         self.assertEqual([i.text for i in load_capture_layers(first)[1].items], ["42"])
+
+    def test_space_pan_does_not_stick_after_losing_focus(self) -> None:
+        hw, c = self.open(), self.c
+        c.focus_force()
+        hw.win.update()
+        c.event_generate("<KeyPress-space>")
+        hw.text_box.focus_force()  # 放開空白鍵時焦點已在別處，收不到 KeyRelease
+        hw.win.update()
+        self.click(c, *self.at(100, 100))
+        self.assertEqual(self.on_disk(), ["1"])
+
+    def test_late_ocr_follows_rename_and_keeps_user_edits(self) -> None:
+        from quick_num_snap.capture_overlay import OcrSaveCoordinator
+        from quick_num_snap.storage import rename_capture
+
+        hw = self.open(("",))
+        cap = hw.captures[0]
+        coord = OcrSaveCoordinator(ocr_enabled=True)
+        coord.bind_saved_path_or_flush(cap.txt_path, "", None)
+        hw.captures[0] = rename_capture(cap, "新名字")
+        path = coord.on_ocr_completed("晚到的文字")
+        self.assertEqual((self.dir / "新名字.txt").read_text(encoding="utf-8"), "晚到的文字")
+        self.assertFalse(cap.txt_path.exists())
+        hw.notify_ocr_updated(path, "晚到的文字")
+        self.assertEqual(hw.text_box.get("1.0", "end-1c"), "晚到的文字")
+
+        hw.text_box.insert("end", "＋手動補充")
+        hw.notify_ocr_updated(path, "又一次辨識")
+        self.assertEqual(hw.text_box.get("1.0", "end-1c"), "晚到的文字＋手動補充")
+
+    def test_ime_is_off_on_canvas_and_on_in_text_box(self) -> None:
+        """注音輸入法開著時 1 會變成 ㄅ、P 會變成 ㄣ；畫布上必須關閉輸入法，文字框則要能打中文。"""
+        hw = self.open()
+        with patch("quick_num_snap.history_window.set_ime_enabled") as ime:
+            hw.text_box.focus_force()
+            hw.win.update()
+            self.assertEqual(ime.call_args.args[1], True)
+            self.c.focus_force()
+            hw.win.update()
+            self.assertEqual(ime.call_args.args[1], False)
+
+    @unittest.skipUnless(sys.platform == "win32", "需要 Windows 輸入法 API")
+    def test_ime_context_really_detached_on_windows(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        imm, user = ctypes.windll.imm32, ctypes.windll.user32
+        user.GetFocus.restype = wintypes.HWND
+        imm.ImmGetContext.argtypes, imm.ImmGetContext.restype = [wintypes.HWND], ctypes.c_void_p
+        hw = self.open()
+        for widget, expect_ime in ((hw.text_box, True), (self.c, False), (hw.text_box, True)):
+            widget.focus_force()
+            hw.win.update()
+            focus = user.GetFocus()
+            self.assertTrue(focus)
+            self.assertEqual(bool(imm.ImmGetContext(focus)), expect_ime)
 
     def test_quit_saves_unsaved_text(self) -> None:
         from quick_num_snap.__main__ import QuickNumSnapApp

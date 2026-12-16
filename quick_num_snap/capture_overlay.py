@@ -19,12 +19,13 @@ from .annotator import (
 from .config import AppConfig
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
-from .storage import SavedCapture, save_capture_pair, update_capture_text
+from .storage import SavedCapture, current_txt_path, save_capture_pair, update_capture_text
 from .win32_bridge import (
     copy_image_to_clipboard,
     copy_text_to_clipboard,
     get_system_dpi_scale,
     grab_virtual_screen,
+    set_ime_enabled,
 )
 
 
@@ -122,6 +123,7 @@ class OcrSaveCoordinator:
             target_path = self.pending_txt_path
 
         if target_path is not None:
+            target_path = current_txt_path(target_path)
             update_capture_text(target_path, cleaned)
         return target_path
 
@@ -171,6 +173,7 @@ class CaptureOverlay:
         self._selected_item_idx: int | None = None
         self._dragging_item_idx: int | None = None
         self._drag_offset: tuple[float, float] = (0.0, 0.0)
+        self._undo_stack: list[list[dict]] = []
 
         self._typing_text: str = ""
         self._typing_rel_pos: tuple[float, float] = (0.0, 0.0)
@@ -203,7 +206,8 @@ class CaptureOverlay:
         self.top.overrideredirect(True)
         self.top.attributes("-topmost", True)
         self.top.configure(bg="#000000")
-        self.top.geometry(f"{self.vw}x{self.vh}{self.vx:+d}{self.vy:+d}")
+        # 座標前固定用「+」：負值須寫成 +-300，若寫成 -300 會被 Tk 當成「距離螢幕右緣 300」
+        self.top.geometry(f"{self.vw}x{self.vh}+{self.vx}+{self.vy}")
 
         self.canvas = tk.Canvas(
             self.top,
@@ -254,6 +258,8 @@ class CaptureOverlay:
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
 
         self.canvas.bind("<KeyPress>", self._on_canvas_key)
+        self.canvas.bind("<FocusIn>", lambda _e: set_ime_enabled(self.canvas.winfo_id(), False))
+        self.canvas.bind("<FocusOut>", lambda _e: set_ime_enabled(self.canvas.winfo_id(), True))
         self.top.bind("<Escape>", self._on_escape)
         self.top.bind("<Control-Return>", lambda e: self._finish_and_save())
 
@@ -261,6 +267,11 @@ class CaptureOverlay:
         self.top.lift()
         self.top.focus_force()
         self.canvas.focus_set()
+
+    def _push_undo_snapshot(self) -> None:
+        self._undo_stack.append(self.session.to_list())
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
 
     # ---------------- 階段 1：框選區域 ----------------
     def _on_left_down(self, event: tk.Event) -> None:
@@ -297,10 +308,12 @@ class CaptureOverlay:
             self._selected_item_idx = hit_idx
             self._dragging_item_idx = hit_idx
             self._drag_offset = (item.x - rel_x, item.y - rel_y)
+            self._push_undo_snapshot()
             self.canvas.configure(cursor="fleur")
             self._redraw_annotations()
             self._update_hint_bar()
         else:
+            self._push_undo_snapshot()
             self.session.add_badge(rel_x, rel_y)
             self._selected_item_idx = len(self.session.items) - 1
             self._hover_item_idx = self._selected_item_idx
@@ -367,11 +380,14 @@ class CaptureOverlay:
                 self._active_stroke_raw.clear()
                 self._active_stroke_preview.clear()
                 self.canvas.delete("live_stroke")
+                self._push_undo_snapshot()
                 added = self.session.add_stroke(self._tool_mode, pts)
                 if added is not None:
                     self._selected_item_idx = len(self.session.items) - 1
                 self._redraw_annotations()
                 self._update_hint_bar()
+            if self._dragging_item_idx is not None and self._undo_stack[-1:] == [self.session.to_list()]:
+                self._undo_stack.pop()  # 只點選、沒有移動
             self._dragging_item_idx = None
 
     def _draw_live_stroke_on_canvas(self) -> None:
@@ -783,6 +799,9 @@ class CaptureOverlay:
         if self._typing_text:
             self._commit_typing_buffer()
         self._tool_mode = mode
+        self._active_stroke_raw.clear()  # 畫到一半切換工具：放棄未完成的筆畫
+        self._active_stroke_preview.clear()
+        self.canvas.delete("live_stroke")
         self._hover_item_idx = None
         self._refresh_tool_button_styles()
         self._update_hint_bar()
@@ -851,6 +870,8 @@ class CaptureOverlay:
         rel_x = float(event.x - rx1)
         rel_y = float(event.y - ry1)
         hit_idx = self.session.hit_test(rel_x, rel_y)
+        if self.session.items:
+            self._push_undo_snapshot()
         if hit_idx is not None:
             self.session.remove_at(hit_idx)
             self._selected_item_idx = None
@@ -871,6 +892,8 @@ class CaptureOverlay:
         hit_idx = None if self._typing_text else self.session.hit_test(rel_x, rel_y)
         if hit_idx is None:
             hit_idx = self._selected_item_idx
+        if hit_idx is not None:
+            self._push_undo_snapshot()
         self.session.adjust_scale(steps, target_index=hit_idx)
         self._redraw_annotations()
         self._update_hint_bar()
@@ -908,10 +931,12 @@ class CaptureOverlay:
                 dx = -step if keysym == "Left" else (step if keysym == "Right" else 0.0)
                 dy = -step if keysym == "Up" else (step if keysym == "Down" else 0.0)
                 rx1, ry1, rx2, ry2 = self.region
+                self._push_undo_snapshot()
                 if self.session.nudge_at(self._selected_item_idx, dx, dy, rx2 - rx1, ry2 - ry1):
                     self._redraw_annotations()
                     return "break"
             if keysym == "Delete":
+                self._push_undo_snapshot()
                 self.session.remove_at(self._selected_item_idx)
                 self._selected_item_idx = len(self.session.items) - 1 if self.session.items else None
                 self._redraw_annotations()
@@ -923,7 +948,8 @@ class CaptureOverlay:
                 self._typing_text = self._typing_text[:-1]
                 self._redraw_annotations()
                 self._update_hint_bar()
-            else:
+            elif self.session.items:
+                self._push_undo_snapshot()
                 self.session.undo_last()
                 self._selected_item_idx = len(self.session.items) - 1 if self.session.items else None
                 self._redraw_annotations()
@@ -951,7 +977,10 @@ class CaptureOverlay:
                 rel_x = float(self._mouse_pos[0] - self.region[0])
                 rel_y = float(self._mouse_pos[1] - self.region[1])
                 steps = 1 if keysym in ("bracketright", "]") else -1
-                self.session.adjust_scale(steps, target_index=self.session.hit_test(rel_x, rel_y))
+                hit_idx = self.session.hit_test(rel_x, rel_y)
+                if hit_idx is not None:
+                    self._push_undo_snapshot()
+                self.session.adjust_scale(steps, target_index=hit_idx)
                 self._redraw_annotations()
                 self._update_hint_bar()
                 return "break"
@@ -986,6 +1015,7 @@ class CaptureOverlay:
         text_val = self._typing_text
         rx, ry = self._typing_rel_pos
         self._typing_text = ""
+        self._push_undo_snapshot()
         added = self.session.add_number_label(text_val, rx, ry)
         if added is not None:
             self._selected_item_idx = len(self.session.items) - 1
@@ -995,8 +1025,10 @@ class CaptureOverlay:
     def _undo_action(self) -> None:
         if self._typing_text:
             self._typing_text = ""
-        else:
-            self.session.undo_last()
+        elif self._undo_stack:
+            self.session.load_list(self._undo_stack.pop())
+            self._hover_item_idx = None
+            self._dragging_item_idx = None
             self._selected_item_idx = len(self.session.items) - 1 if self.session.items else None
         self._redraw_annotations()
         self._update_hint_bar()

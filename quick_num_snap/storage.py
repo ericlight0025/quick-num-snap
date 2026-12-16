@@ -188,6 +188,7 @@ def save_capture_pair(
 
     png_path = temp_dir / f"{stem}.png"
     txt_path = temp_dir / f"{stem}.txt"
+    _renamed_txt.pop(txt_path, None)  # 舊名字被新擷圖重新使用
 
     image.convert("RGB").save(png_path, format="PNG")
     normalized_text = (text or "").replace("\r\n", "\n").strip()
@@ -224,6 +225,19 @@ def save_capture_pair(
     )
 
 
+# 改名前的 .txt 路徑 → 改名後路徑。OCR 可能在改名之後才完成，需據此寫到正確的檔案。
+_renamed_txt: dict[Path, Path] = {}
+
+
+def current_txt_path(txt_path: Path) -> Path:
+    """若擷圖在 OCR 完成前已改名，回傳改名後的 .txt 路徑。"""
+    seen: set[Path] = set()
+    while txt_path in _renamed_txt and txt_path not in seen:
+        seen.add(txt_path)
+        txt_path = _renamed_txt[txt_path]
+    return txt_path
+
+
 def rename_capture(cap: SavedCapture, new_raw_name: str) -> SavedCapture:
     """將既有擷圖的 .png、.txt 與隱藏的 .raw.png / .layers.json 同步重新命名。"""
     new_stem = sanitize_capture_stem(new_raw_name)
@@ -256,6 +270,8 @@ def rename_capture(cap: SavedCapture, new_raw_name: str) -> SavedCapture:
     if old_json.exists():
         old_json.rename(new_json)
 
+    _renamed_txt.pop(new_txt, None)
+    _renamed_txt[cap.txt_path] = new_txt
     _mark_owned(temp_dir, new_stem, old_stem=cap.stem)
     sync_latest_txt(temp_dir)
     return SavedCapture(

@@ -26,7 +26,12 @@ from .storage import (
     save_updated_capture_layers,
     update_capture_text,
 )
-from .win32_bridge import copy_image_to_clipboard, copy_text_to_clipboard, get_system_dpi_scale
+from .win32_bridge import (
+    copy_image_to_clipboard,
+    copy_text_to_clipboard,
+    get_system_dpi_scale,
+    set_ime_enabled,
+)
 
 
 logger = get_logger("editor")
@@ -162,8 +167,9 @@ class HistoryWindow:
     def notify_ocr_updated(self, txt_path: Path, new_text: str) -> None:
         for idx, cap in enumerate(self.captures):
             if cap.txt_path.resolve() == txt_path.resolve():
+                untouched = self.text_box.get("1.0", "end-1c").strip() == cap.text.strip()
                 cap.text = new_text
-                if idx == self._selected_capture_idx:
+                if idx == self._selected_capture_idx and untouched:  # 不蓋掉使用者正在打的內容
                     self.text_box.delete("1.0", "end")
                     if new_text:
                         self.text_box.insert("1.0", new_text)
@@ -468,6 +474,8 @@ class HistoryWindow:
         self.editor_canvas.bind("<MouseWheel>", self._on_canvas_wheel)
         self.editor_canvas.bind("<KeyPress>", self._on_canvas_key)
         self.editor_canvas.bind("<KeyRelease-space>", self._on_space_release)
+        self.editor_canvas.bind("<FocusIn>", lambda _e: set_ime_enabled(self.editor_canvas.winfo_id(), False))
+        self.editor_canvas.bind("<FocusOut>", self._on_canvas_focus_out)
 
         # [右下區] 辨識文字內容卡
         txt_card = tk.Frame(
@@ -1028,6 +1036,10 @@ class HistoryWindow:
         self._pan_drag_start = None
         self.editor_canvas.configure(cursor="tcross")
 
+    def _on_canvas_focus_out(self, event: tk.Event) -> None:
+        set_ime_enabled(self.editor_canvas.winfo_id(), True)
+        self._on_space_release(event)  # 焦點離開後收不到放開空白鍵，避免卡在平移模式
+
     def _on_space_release(self, _event: tk.Event) -> None:
         self._space_pan_held = False
         if self._pan_drag_start is not None:
@@ -1175,6 +1187,8 @@ class HistoryWindow:
         if self._typing_text:
             self._commit_typing_in_editor()
         self._tool_mode = mode
+        self._active_stroke_raw.clear()  # 畫到一半切換工具：放棄未完成的筆畫
+        self._active_stroke_preview.clear()
         self._hover_layer_idx = None
         self._refresh_tool_button_styles()
         self._redraw_editor_canvas()
