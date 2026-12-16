@@ -535,6 +535,25 @@ class TestClipboardErrorReportingAndLogging(unittest.TestCase):
         finally:
             host.stop()
 
+    def test_real_print_screen_key_captures_exactly_once(self) -> None:
+        """Windows 11 會用 PrintScreen 開剪取工具；必須由本程式收到，且熱鍵與 Hook 不可重複觸發。"""
+        import ctypes
+
+        keybd_event = ctypes.windll.user32.keybd_event
+        q: queue.Queue[str] = queue.Queue()
+        host = Win32TrayAndHotkeyHost(command_queue=q, use_print_screen=True, backup_hotkey="")
+        host.start()
+        try:
+            self.assertEqual(host.prtsc_mode, "ll_hook")
+            for expected in (1, 2):
+                keybd_event(0x2C, 0, 0, 0)
+                time.sleep(0.05)
+                keybd_event(0x2C, 0, 0x0002, 0)
+                time.sleep(0.6)
+                self.assertEqual(q.qsize(), expected)
+        finally:
+            host.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

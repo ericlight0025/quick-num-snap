@@ -150,7 +150,7 @@ WM_SYSKEYDOWN = 0x0104
 WH_KEYBOARD_LL = 13
 VK_SNAPSHOT = 0x2C
 VK_CONTROL = 0x11
-VK_MENU = 0x12
+VK_MODIFIERS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, 左右 Win
 VK_SHIFT = 0x10
 
 MOD_ALT = 0x0001
@@ -710,25 +710,33 @@ class Win32TrayAndHotkeyHost:
         self._nid = nid
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
 
-        # 預設僅註冊單一 PrintScreen 熱鍵（不額外搶佔其他常用組合鍵）；若被系統佔用則自動啟動低階鍵盤 Hook 接手
+        # Windows 11 預設會用 PrintScreen 開「剪取工具」，且 RegisterHotKey 仍回報成功，按鍵卻收不到。
+        # 因此優先用低階鍵盤 Hook 在系統之前攔下單獨的 PrintScreen；
+        # 熱鍵仍一併註冊，涵蓋 Hook 收不到按鍵的情況（例如前景是系統管理員視窗）。
         if self.use_print_screen:
             ok_prtsc = bool(user32.RegisterHotKey(hwnd, HOTKEY_ID_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT))
-            if ok_prtsc:
-                self.prtsc_mode = "hotkey"
-            else:
-                def _ll_kb_proc(n_code: int, wparam: int, lparam: int) -> int:
-                    if n_code >= 0 and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                        kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                        if kb.vkCode == VK_SNAPSHOT:
-                            alt_down = (user32.GetAsyncKeyState(VK_MENU) & 0x8000) != 0
-                            if not alt_down and not self.is_busy_fn():
-                                user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0)
-                                return 1
-                    return user32.CallNextHookEx(self._hook_handle, n_code, wparam, lparam)
+            prtsc_held = False
 
-                self._hookproc_ref = HOOKPROC(_ll_kb_proc)
-                self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hookproc_ref, None, 0)
-                self.prtsc_mode = "ll_hook" if self._hook_handle else "unavailable"
+            def _ll_kb_proc(n_code: int, wparam: int, lparam: int) -> int:
+                nonlocal prtsc_held
+                if n_code >= 0:
+                    kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    if kb.vkCode == VK_SNAPSHOT:
+                        if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                            # Alt／Ctrl／Shift／Win＋PrintScreen 保留給系統原本的功能
+                            if prtsc_held or not any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in VK_MODIFIERS):
+                                if not prtsc_held:
+                                    prtsc_held = True
+                                    user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0)
+                                return 1
+                        elif prtsc_held:
+                            prtsc_held = False
+                            return 1
+                return user32.CallNextHookEx(self._hook_handle, n_code, wparam, lparam)
+
+            self._hookproc_ref = HOOKPROC(_ll_kb_proc)
+            self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hookproc_ref, hinst, 0)
+            self.prtsc_mode = "ll_hook" if self._hook_handle else ("hotkey" if ok_prtsc else "unavailable")
 
         parsed_backup = parse_hotkey_spec(self.backup_hotkey)
         if parsed_backup:
