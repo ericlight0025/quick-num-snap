@@ -200,6 +200,20 @@ class TestOverlayFeatures(UiTestCase):
         self.assertEqual([i.text for i in ov.session.items], ["1", "2", "3"])
         ov._cancel()
 
+    def test_click_without_move_keeps_full_undo_history(self) -> None:
+        """Bug 2：復原紀錄已滿 50 筆時，單純點選圖層不可擠掉最舊的一筆。"""
+        ov = self.open()
+        c = ov.canvas
+        self.click(c, 150, 150)  # 第 1 筆：新增序號
+        for _ in range(49):  # 第 2～50 筆：微調
+            self.key(c, "Right")
+        self.assertEqual(ov.session.items[0].x, 149)
+        self.click(c, 199, 150)  # 只點選、不移動
+        for _ in range(50):
+            self.key(c, "z", state=CTRL)
+        self.assertEqual(ov.session.items, [])
+        ov._cancel()
+
     def test_bracket_keys_resize_pointed_layer(self) -> None:
         """README：指在圖層上轉滾輪（或按 [ ]）調整粗細大小。"""
         ov = self.open()
@@ -428,6 +442,75 @@ class TestEditorFeatures(UiTestCase):
         self.assertEqual(self.on_disk(), ["1", "2"])
         self.click(c, *self.at(100, 100), button=3)
         self.assertEqual(self.on_disk(), ["2"])
+
+    def center_on(self, zoom: float, ix: float, iy: float) -> None:
+        """把指定的圖片座標放大後移到畫布中央。"""
+        hw = self.hw
+        hw._zoom_override, hw._pan_x, hw._pan_y = zoom, 0.0, 0.0
+        hw._redraw_editor_canvas()
+        cx, cy = self.at(ix, iy)
+        hw._pan_x += self.c.winfo_width() // 2 - cx
+        hw._pan_y += self.c.winfo_height() // 2 - cy
+        hw._redraw_editor_canvas()
+
+    def disk_xy(self) -> tuple[float, float]:
+        item = load_capture_layers(self.hw.captures[self.hw._selected_capture_idx])[1].items[0]
+        return item.x, item.y
+
+    def test_drag_saves_at_every_zoom_and_speed(self) -> None:
+        """Bug 1：放大 500% 時每次只移動 1 個畫面像素，單次位移小於 0.3，放開後仍須存檔並可復原。"""
+        hw, c = self.open(), self.c
+        for zoom in (0.5, 1.0, 2.5, 5.0):
+            for slow in (True, False):
+                with self.subTest(zoom=zoom, slow=slow):
+                    hw._reset_zoom_fit()
+                    self.click(c, *self.at(250, 150))
+                    x0, y0 = self.disk_xy()
+                    self.center_on(zoom, x0, y0)
+                    sx, sy = map(int, self.at(x0, y0))
+                    copies = len(self.images)
+                    c.event_generate("<ButtonPress-1>", x=sx, y=sy)
+                    for i in (range(1, 21) if slow else (20,)):
+                        c.event_generate("<B1-Motion>", x=sx + i, y=sy, state=BUTTON1)
+                    c.event_generate("<ButtonRelease-1>", x=sx + 20, y=sy, state=BUTTON1)
+                    self.root.update()
+                    self.assertAlmostEqual(self.disk_xy()[0], x0 + 20 / zoom, delta=0.6)
+                    self.assertEqual(len(self.images), copies + 1)  # 移動後同步剪貼簿一次
+                    self.key(c, "z", state=CTRL)
+                    self.assertEqual(self.disk_xy(), (x0, y0))
+                    hw._clear_all_layers()
+
+    def test_drag_back_to_origin_is_not_an_edit(self) -> None:
+        hw, c = self.open(), self.c
+        self.click(c, *self.at(250, 150))
+        self.center_on(5.0, *self.disk_xy())
+        before, copies = self.disk_xy(), len(self.images)
+        png = hw.captures[0].png_path
+        mtime = png.stat().st_mtime_ns
+        sx, sy = map(int, self.at(*before))
+        c.event_generate("<ButtonPress-1>", x=sx, y=sy)
+        for i in list(range(1, 21)) + list(range(19, -1, -1)):
+            c.event_generate("<B1-Motion>", x=sx + i, y=sy, state=BUTTON1)
+        c.event_generate("<ButtonRelease-1>", x=sx, y=sy, state=BUTTON1)
+        self.root.update()
+        self.assertEqual((self.disk_xy(), len(self.images), png.stat().st_mtime_ns), (before, copies, mtime))
+        self.key(c, "z", state=CTRL)  # 沒有產生無效紀錄，復原直接撤回新增的序號
+        self.assertEqual(self.on_disk(), [])
+
+    def test_click_without_move_keeps_full_undo_history(self) -> None:
+        """Bug 2：復原紀錄已滿 50 筆時，單純點選圖層不可擠掉最舊的一筆，也不應存檔。"""
+        hw, c = self.open(), self.c
+        hw._set_zoom_100()
+        self.click(c, *self.at(100, 100))  # 第 1 筆：新增序號
+        for _ in range(49):  # 第 2～50 筆：微調
+            self.key(c, "Right")
+        self.assertEqual(self.disk_xy(), (149, 100))
+        copies = len(self.images)
+        self.click(c, *self.at(149, 100))  # 只點選、不移動
+        self.assertEqual(len(self.images), copies)
+        for _ in range(50):
+            self.key(c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), [])
 
     def test_typing_number_in_editor(self) -> None:
         self.open()
