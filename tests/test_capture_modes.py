@@ -11,7 +11,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from quick_num_snap.__main__ import QuickNumSnapApp
 from quick_num_snap.capture_overlay import CaptureOverlay
@@ -335,7 +335,11 @@ class TestEditorPinAndCaptureMenu(UiTestCase):
         self.assertEqual(len(self.pinned), 1)
         img, stem = self.pinned[0]
         self.assertEqual(stem, "cap0")
-        self.assertNotEqual(img.getpixel((100, 100)), (255, 255, 255))  # 釘上去的是含標註的版本
+        # 釘上去的是含標註的版本：序號圓圈畫在點擊處附近（圓心可能剛好是白色數字，所以看整塊範圍）
+        changed = ImageChops.difference(img, Image.new("RGB", img.size, "white")).getbbox()
+        self.assertIsNotNone(changed)
+        l, t, r, b = changed
+        self.assertTrue(l <= 100 <= r and t <= 100 <= b, changed)
         self.assertEqual(img.getpixel((5, 5)), (255, 255, 255))
 
     def test_capture_menu_offers_all_modes(self) -> None:
