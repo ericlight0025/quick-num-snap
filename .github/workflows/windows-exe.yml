@@ -1,7 +1,8 @@
 name: Windows EXE
 
-# PR / main：測試、打包、實際操作 EXE 驗收。
-# 推送 v* 標籤：以上全過才把「同一個」EXE 發佈到 Releases，避免 EXE 與原始碼版本脫節。
+# PR：測試、打包、實際操作 EXE 驗收，不發佈。
+# 合併到 main：同樣驗收；pyproject.toml 的版號還沒發佈過時，把「同一個」EXE 發佈到 Releases。
+# 推送 v* 標籤（或在網頁上發佈）：驗收後把 EXE 附到該版本。
 on:
   pull_request:
   push:
@@ -28,8 +29,13 @@ jobs:
       - name: 打包 EXE
         shell: cmd
         run: build_exe.bat
+      - name: 下載第一個公開版本（測試從舊版升級）
+        continue-on-error: true  # 舊版日後若從 Releases 移除，只略過升級情境
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v1.1.0 --pattern QuickNumSnap.exe --dir old
       - name: 用滑鼠鍵盤實際操作 EXE
-        run: python tests/smoke_exe.py dist/QuickNumSnap.exe smoke
+        run: python tests/smoke_exe.py dist/QuickNumSnap.exe smoke old/QuickNumSnap.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -42,12 +48,14 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-latest
+    concurrency: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: QuickNumSnap
@@ -55,11 +63,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        # 從網頁發佈時 Release 已存在，只需補上 EXE；用 git 推標籤時則由這裡建立
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" QuickNumSnap.exe --clobber
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=$GITHUB_REF_NAME
           else
-            gh release create "$TAG" QuickNumSnap.exe --verify-tag --title "Quick Num Snap $TAG" --generate-notes
+            tag=v$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          fi
+          notes="下載 QuickNumSnap.exe，放在可寫入的資料夾後雙擊執行。適用於 Windows 10/11 64 位元，不需另外安裝 Python。程式啟動後會縮入系統匣，按 PrintScreen 擷圖。
+
+          從舊版更新：直接開啟新版即可，常駐中的舊版會自動結束。放在原本的資料夾，先前的擷圖紀錄才會保留。"
+
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" QuickNumSnap.exe --target "$GITHUB_SHA" --title "Quick Num Snap $tag" --notes "$notes" --generate-notes
+          elif [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release upload "$tag" QuickNumSnap.exe --clobber
+          else
+            echo "::notice::$tag 已經發佈過，這次不更新 EXE。要發佈新版請調高 pyproject.toml 與 quick_num_snap/__init__.py 的版號。"
           fi

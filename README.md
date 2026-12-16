@@ -75,11 +75,4 @@ build_exe.bat
 
 ### 發佈新版
 
-EXE 由 GitHub Actions 打包，並在 Windows 上實際用滑鼠畫過紅筆與螢光筆，通過後才會發佈。更新 `pyproject.toml` 與 `quick_num_snap/__init__.py` 的版號、合併到 `main` 後，推送標籤即可：
-
-```bat
-git tag v1.2.0
-git push origin v1.2.0
-```
-
-也可以在 GitHub 網頁的 Releases 直接建立新標籤並發佈，約 3 分鐘後 EXE 會自動附上。
+更新 `pyproject.toml` 與 `quick_num_snap/__init__.py` 的版號，合併到 `main` 即可。GitHub Actions 會在 Windows 上測試、打包，並用滑鼠鍵盤實際操作 EXE，全部通過後自動建立 Release 並附上 EXE。版號沒變時只測試、不發佈。

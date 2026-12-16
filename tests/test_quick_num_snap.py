@@ -37,6 +37,15 @@ from quick_num_snap.win32_bridge import (
 )
 
 
+class TestVersion(unittest.TestCase):
+    def test_version_numbers_match(self) -> None:
+        """合併到 main 時依 pyproject.toml 的版號發佈、升級時依 __version__ 判斷新舊，兩者不可脫節。"""
+        from quick_num_snap import __version__
+
+        pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertIn(f'\nversion = "{__version__}"\n', pyproject)
+
+
 class TestAnnotatorAndLayers(unittest.TestCase):
     def test_badge_numbering_gap_fill_and_nudge(self) -> None:
         session = AnnotationSession(default_scale=1.0)
@@ -551,6 +560,33 @@ class TestClipboardErrorReportingAndLogging(unittest.TestCase):
                 keybd_event(0x2C, 0, 0x0002, 0)
                 time.sleep(0.6)
                 self.assertEqual(q.qsize(), expected)
+        finally:
+            host.stop()
+
+    def test_only_newer_version_replaces_resident_instance(self) -> None:
+        import ctypes
+
+        from quick_num_snap.win32_bridge import APP_VERSION_CODE, replace_older_instance
+
+        if ctypes.windll.user32.FindWindowW("QuickNumSnapTrayWndClass", "QuickNumSnap_TrayHost_v1"):
+            self.skipTest("本機正有 Quick Num Snap 常駐，避免把它關掉")
+        self.assertFalse(replace_older_instance())  # 沒有常駐程式
+
+        q: queue.Queue[str] = queue.Queue()
+        host = Win32TrayAndHotkeyHost(command_queue=q, use_print_screen=False, backup_hotkey="")
+        host.start()
+        try:
+            for version in (APP_VERSION_CODE, APP_VERSION_CODE - 1):  # 同版或較舊：不可把常駐中的關掉
+                self.assertFalse(replace_older_instance(my_version=version))
+            self.assertTrue(q.empty())
+
+            seen: list[str] = []
+            # 代替主程式：收到 exit 就結束常駐
+            app = threading.Thread(target=lambda: (seen.append(q.get(timeout=5)), host.stop()))
+            app.start()
+            self.assertTrue(replace_older_instance(my_version=APP_VERSION_CODE + 1))
+            app.join(timeout=5)
+            self.assertEqual(seen, ["exit"])
         finally:
             host.stop()
 
