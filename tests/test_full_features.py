@@ -870,12 +870,19 @@ class TestEditorFeatures(UiTestCase):
         self.key(c, "c")
         self.drag(c, self.at(40, 30), self.at(440, 280))
         cap = hw.captures[0]
-        self.assertEqual(Image.open(cap.png_path).size, (400, 250))
-        self.assertEqual(self.images[-1].size, (400, 250))
-        self.assertIn("裁切後 400×250", hw._dimensions.get())
+        # 畫布座標換算回圖片座標時，依視窗大小可能差 1 像素，輸出尺寸以實際裁切範圍為準。
+        x0, y0, x1, y1 = hw._session.crop
+        size = (x1 - x0, y1 - y0)
+        for got, want in zip(size, (400, 250)):
+            self.assertAlmostEqual(got, want, delta=1)
+        with Image.open(cap.png_path) as im:
+            self.assertEqual(im.size, size)
+        self.assertEqual(self.images[-1].size, size)
+        self.assertIn(f"裁切後 {size[0]}×{size[1]}", hw._dimensions.get())
         self.assertEqual(load_capture_layers(cap)[0].size, (500, 300))  # 原圖保留
         self.key(c, "z", state=CTRL)
-        self.assertEqual(Image.open(cap.png_path).size, (500, 300))
+        with Image.open(cap.png_path) as im:
+            self.assertEqual(im.size, (500, 300))
         self.assertIsNone(hw._session.crop)
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow"])
