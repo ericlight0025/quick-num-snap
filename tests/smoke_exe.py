@@ -78,18 +78,51 @@ def wait_until(cond: Callable[[], object], timeout_sec: float = 20.0) -> object:
     return None
 
 
-def overlay_open() -> bool:
-    """擷圖畫面＝覆蓋整個螢幕的 Tk 前景視窗。"""
-    hwnd = user32.GetForegroundWindow()
-    class_name = ctypes.create_unicode_buffer(64)
+def describe(hwnd: int | None) -> tuple[str, str, tuple[int, int]]:
+    class_name, title = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(64)
     rect = wintypes.RECT()
-    user32.GetClassNameW(wintypes.HWND(hwnd), class_name, 64)
-    user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
-    return (
-        class_name.value == "TkTopLevel"
-        and rect.right - rect.left >= user32.GetSystemMetrics(0)
-        and rect.bottom - rect.top >= user32.GetSystemMetrics(1)
-    )
+    h = wintypes.HWND(hwnd)
+    user32.GetClassNameW(h, class_name, 64)
+    user32.GetWindowTextW(h, title, 64)
+    user32.GetWindowRect(h, ctypes.byref(rect))
+    return class_name.value, title.value, (rect.right - rect.left, rect.bottom - rect.top)
+
+
+def visible_windows() -> list[int]:
+    found: list[int] = []
+    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _collect(hwnd: int, _param: int) -> bool:
+        if user32.IsWindowVisible(wintypes.HWND(hwnd)):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(proto(_collect), 0)
+    return found
+
+
+def overlay_hwnd() -> int | None:
+    """擷圖畫面＝覆蓋整個螢幕的 Tk 視窗。"""
+    screen = (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+    for hwnd in visible_windows():
+        class_name, _, (w, h) = describe(hwnd)
+        if class_name == "TkTopLevel" and w >= screen[0] and h >= screen[1]:
+            return hwnd
+    return None
+
+
+def overlay_open() -> bool:
+    return overlay_hwnd() is not None
+
+
+def overlay_has_focus() -> bool:
+    """沒拿到焦點的話，使用者按的 P／H／Enter 會跑到別的程式。"""
+    hwnd = overlay_hwnd()
+    return hwnd is not None and hwnd == user32.GetForegroundWindow()
+
+
+def window_report() -> str:
+    return f"前景={describe(user32.GetForegroundWindow())} 可見={[describe(h) for h in visible_windows()]}"
 
 
 def editor_hwnd() -> int | None:
@@ -161,7 +194,10 @@ class Smoke:
             check("常駐系統匣", wait_until(tray_hwnd, 60))
             time.sleep(4.0)  # 等 OCR 預熱與提示
             press(VK_PRINTSCREEN)
-            check("PrintScreen 叫出擷圖畫面", wait_until(overlay_open))
+            opened = wait_until(overlay_open, 10)
+            check("PrintScreen 叫出擷圖畫面", opened, "" if opened else window_report())
+            focused = wait_until(overlay_has_focus, 3)
+            check("擷圖畫面取得鍵盤焦點", focused, "" if focused else window_report())
             time.sleep(1.0)
             press(VK_ESC)
             check("Esc 取消擷圖", wait_until(lambda: not overlay_open()))
