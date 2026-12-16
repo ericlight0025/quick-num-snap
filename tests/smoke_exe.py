@@ -1,7 +1,9 @@
 """對「打包好的 EXE」做實機驗收：用真的滑鼠、鍵盤、剪貼簿與系統匣訊息操作一遍。
 
 用法（只能在有桌面的 Windows 執行，過程中會接管滑鼠鍵盤，請先結束已常駐的 Quick Num Snap）：
-    python tests/smoke_exe.py dist/QuickNumSnap.exe [截圖輸出資料夾]
+    python tests/smoke_exe.py dist/QuickNumSnap.exe [截圖輸出資料夾] [舊版 EXE]
+
+有提供舊版 EXE 時，會多驗收「舊版還常駐著就直接開新版」的升級情境。
 
 存在的理由：v1.1.0 的 EXE 比紅筆／螢光筆功能更早打包，光檢查「EXE 有沒有在」抓不到這種問題。
 """
@@ -243,16 +245,58 @@ class Smoke:
             subprocess.run([str(self.exe), "--history"], cwd=self.work, timeout=60, check=False)
             check("第二次啟動會沿用常駐程式", wait_until(editor_hwnd))
 
+            user32.PostMessageW(editor_hwnd(), WM_CLOSE, 0, 0)
+            wait_until(lambda: not editor_hwnd())
+            subprocess.run([str(self.exe)], cwd=self.work, timeout=60, check=False)
+            check("常駐中再開一次同版 EXE 會直接擷圖", wait_until(overlay_open) and proc.poll() is None)
+            wait_until(overlay_has_focus, 3)
+            press(VK_ESC)
+            wait_until(lambda: not overlay_open())
+
             user32.PostMessageW(tray_hwnd(), WM_COMMAND, ID_TRAY_EXIT, 0)
             check("系統匣選單可正常結束", wait_until(lambda: proc.poll() is not None), proc.poll())
         finally:
             kill(text_win)
             kill(proc)
 
+    def run_upgrade(self, old_exe: Path) -> None:
+        """升級：使用者通常不會先結束舊版，就直接雙擊剛下載的新版。"""
+        before = self.layer_files()
+        old_dir = self.work / "old"
+        old_dir.mkdir()
+        old = subprocess.Popen([shutil.copy2(old_exe, old_dir / old_exe.name)], cwd=old_dir)
+        new = None
+        try:
+            check("舊版常駐中", wait_until(tray_hwnd, 60))
+            time.sleep(4.0)
+            new = subprocess.Popen([str(self.exe)], cwd=self.work)
+            took_over = wait_until(lambda: old.poll() is not None and tray_hwnd(), 40)
+            self.shot("upgrade")
+            check("新版接手常駐、舊版自動結束", took_over and new.poll() is None, (old.poll(), new.poll()))
+            time.sleep(4.0)
+            press(VK_PRINTSCREEN)
+            check("升級後可擷圖", wait_until(overlay_open))
+            time.sleep(1.0)
+            drag(100, 100, 700, 340)
+            time.sleep(1.0)
+            press(ord("P"))
+            drag(150, 160, 600, 170)
+            press(VK_ENTER)
+            layers = wait_until(lambda: self.layer_files() - before)
+            check("升級後有存檔", layers)
+            time.sleep(0.5)
+            kinds = kinds_of(next(iter(layers)))
+            check("升級後紅筆可用", kinds == ["pen"], kinds)
+        finally:
+            for proc in (old, new):
+                if proc is not None:
+                    kill(proc)
+
 
 def main() -> int:
     exe = Path(sys.argv[1]).resolve()
     shots = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
+    old_exe = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
     if shots:
         shots.mkdir(parents=True, exist_ok=True)
     user32.SetProcessDPIAware()
@@ -266,6 +310,10 @@ def main() -> int:
         try:
             smoke.run_once_mode()
             smoke.run_tray_mode()
+            if old_exe is not None and old_exe.exists():
+                smoke.run_upgrade(old_exe)
+            else:
+                print("SKIP 升級情境：沒有提供舊版 EXE")
         finally:
             smoke.shot("last")
             for log in (work / "logs").glob("*.log"):

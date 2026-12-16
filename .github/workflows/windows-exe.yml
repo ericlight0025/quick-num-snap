@@ -28,8 +28,13 @@ jobs:
       - name: 打包 EXE
         shell: cmd
         run: build_exe.bat
+      - name: 下載第一個公開版本（測試從舊版升級）
+        continue-on-error: true  # 舊版日後若從 Releases 移除，只略過升級情境
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v1.1.0 --pattern QuickNumSnap.exe --dir old
       - name: 用滑鼠鍵盤實際操作 EXE
-        run: python tests/smoke_exe.py dist/QuickNumSnap.exe smoke
+        run: python tests/smoke_exe.py dist/QuickNumSnap.exe smoke old/QuickNumSnap.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with:
