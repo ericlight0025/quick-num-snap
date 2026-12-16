@@ -402,7 +402,7 @@ class TestEditorFeatures(UiTestCase):
         self.assertIn("螢光筆", box.get(1))
         x, y, width, height = box.bbox(0)
         self.click(box, x + width // 2, y + height // 2)
-        self.assertEqual(hw._selected_layer_idx, 0)
+        self.assertEqual(hw._edit.selected, 0)
         self.assertEqual(self.root.focus_get(), self.c)
         self.key(self.c, "Delete")
         self.assertEqual(self.on_disk(), ["highlighter"])

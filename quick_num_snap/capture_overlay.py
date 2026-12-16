@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from pathlib import Path
 import threading
 import tkinter as tk
@@ -10,14 +9,9 @@ from typing import Callable
 from PIL import Image, ImageEnhance, ImageTk
 
 from . import studio as ui
-from .annotator import (
-    AnnotationItem,
-    AnnotationSession,
-    ToolMode,
-    get_item_sprite,
-    stroke_width_for,
-)
+from .annotator import AnnotationSession, ToolMode, stroke_width_for
 from .config import AppConfig
+from .editing import STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
 from .storage import PendingText, SavedCapture, finish_pending_text, pending_text, save_capture_pair, update_capture_text
@@ -32,23 +26,6 @@ from .win32_bridge import (
 
 
 logger = get_logger("overlay")
-
-_NUMPAD_MAP = {
-    "KP_0": "0",
-    "KP_1": "1",
-    "KP_2": "2",
-    "KP_3": "3",
-    "KP_4": "4",
-    "KP_5": "5",
-    "KP_6": "6",
-    "KP_7": "7",
-    "KP_8": "8",
-    "KP_9": "9",
-    "KP_Decimal": ".",
-    "KP_Subtract": "-",
-    "KP_Add": "+",
-    "KP_Divide": "/",
-}
 
 
 @dataclass
@@ -140,6 +117,8 @@ class CaptureOverlay:
             default_scale=dpi_adjusted_scale,
             badge_color=config.badge_color,
         )
+        # 選取、拖曳、筆畫、數字輸入與復原紀錄，和編輯器共用同一套邏輯。框選後才知道範圍大小。
+        self.edit = AnnotationEditor(self.session)
 
         self.phase: str = "selecting"
         self._closed = False
@@ -151,20 +130,7 @@ class CaptureOverlay:
         self.crop_img: Image.Image | None = None
 
         self._mouse_pos: tuple[int, int] = (self.vw // 2, self.vh // 2)
-        self._tool_mode: ToolMode = "badge"
         self._tool_btns: dict[ToolMode, tk.Button] = {}
-        self._active_stroke_raw: list[tuple[float, float]] = []
-        self._active_stroke_preview: list[tuple[float, float]] = []
-
-        self._hover_item_idx: int | None = None
-        self._selected_item_idx: int | None = None
-        self._dragging_item_idx: int | None = None
-        self._drag_offset: tuple[float, float] = (0.0, 0.0)
-        self._undo_stack: list[list[dict]] = []
-
-        self._typing_text: str = ""
-        self._typing_rel_pos: tuple[float, float] = (0.0, 0.0)
-        self._typing_anchor_canvas: tuple[int, int] = (0, 0)
 
         # F2 預先命名（空字串代表使用預設 snap_時間戳）
         self._custom_name: str = ""
@@ -177,6 +143,7 @@ class CaptureOverlay:
         self._dim_tk: ImageTk.PhotoImage | None = None
         self._live_crop_tk: ImageTk.PhotoImage | None = None
         self._annot_sprite_tks: list[ImageTk.PhotoImage] = []
+        self._sprite_cache = ui.SpriteCache()
 
         self._panel_frame: tk.Frame | None = None
         self._panel_window_id: int | None = None
@@ -256,11 +223,6 @@ class CaptureOverlay:
         self.top.focus_force()
         self.canvas.focus_set()
 
-    def _push_undo_snapshot(self) -> None:
-        self._undo_stack.append(self.session.to_list())
-        if len(self._undo_stack) > 50:
-            self._undo_stack.pop(0)
-
     # ---------------- 階段 1：框選區域 ----------------
     def _on_left_down(self, event: tk.Event) -> None:
         self.canvas.focus_set()
@@ -268,46 +230,16 @@ class CaptureOverlay:
             self._drag_start = (event.x, event.y)
             self.canvas.delete("select_banner")
             return
-
-        if self._typing_text:
-            self._commit_typing_buffer()
-
         if not self.region:
             return
         rx1, ry1, rx2, ry2 = self.region
-        if not (rx1 <= event.x <= rx2 and ry1 <= event.y <= ry2):
-            self._selected_item_idx = None
-            self._redraw_annotations()
-            return
-
-        rel_x = float(event.x - rx1)
-        rel_y = float(event.y - ry1)
-
-        if self._tool_mode in ("pen", "highlighter"):
-            self._selected_item_idx = None
-            self._active_stroke_raw = [(rel_x, rel_y)]
-            self._active_stroke_preview = [(rel_x, rel_y)]
-            self._draw_live_stroke_on_canvas()
-            return
-
-        hit_idx = self.session.hit_test(rel_x, rel_y)
-        if hit_idx is not None:
-            item = self.session.items[hit_idx]
-            self._selected_item_idx = hit_idx
-            self._dragging_item_idx = hit_idx
-            self._drag_offset = (item.x - rel_x, item.y - rel_y)
-            self._push_undo_snapshot()
-            self.canvas.configure(cursor="fleur")
-            self._redraw_annotations()
-            self._update_hint_bar()
+        if rx1 <= event.x <= rx2 and ry1 <= event.y <= ry2:
+            self.edit.press(float(event.x - rx1), float(event.y - ry1))
+            if self.edit.tool == "badge":
+                self.canvas.configure(cursor="fleur")
         else:
-            self._push_undo_snapshot()
-            self.session.add_badge(rel_x, rel_y)
-            self._selected_item_idx = len(self.session.items) - 1
-            self._hover_item_idx = self._selected_item_idx
-            self.canvas.configure(cursor="fleur")
-            self._redraw_annotations()
-            self._update_hint_bar()
+            self.edit.press_outside()
+        self._refresh_annotations()
 
     def _on_left_drag(self, event: tk.Event) -> None:
         self._mouse_pos = (event.x, event.y)
@@ -317,37 +249,13 @@ class CaptureOverlay:
             y1, y2 = sorted((max(0, sy), min(self.vh, event.y)))
             self._draw_live_selection(x1, y1, x2, y2)
             return
-
-        if self.phase == "annotating" and self._active_stroke_raw and self.region:
-            rx1, ry1, rx2, ry2 = self.region
-            w = float(rx2 - rx1)
-            h = float(ry2 - ry1)
-            rel_x = max(0.0, min(w, float(event.x - rx1)))
-            rel_y = max(0.0, min(h, float(event.y - ry1)))
-            shift_held = (int(event.state) & 0x0001) != 0
-            sx0, sy0 = self._active_stroke_raw[0]
-            if shift_held:
-                if abs(rel_x - sx0) >= abs(rel_y - sy0):
-                    rel_y = sy0
-                else:
-                    rel_x = sx0
-                self._active_stroke_preview = [(sx0, sy0), (rel_x, rel_y)]
-            else:
-                lx, ly = self._active_stroke_raw[-1]
-                if (rel_x - lx) ** 2 + (rel_y - ly) ** 2 >= 2.25:
-                    self._active_stroke_raw.append((rel_x, rel_y))
-                self._active_stroke_preview = list(self._active_stroke_raw)
-            self._draw_live_stroke_on_canvas()
+        if self.phase != "annotating" or not self.region:
             return
-
-        if self.phase == "annotating" and self._dragging_item_idx is not None and self.region:
-            rx1, ry1, rx2, ry2 = self.region
-            w = rx2 - rx1
-            h = ry2 - ry1
-            rel_x = max(0.0, min(float(w), float(event.x - rx1) + self._drag_offset[0]))
-            rel_y = max(0.0, min(float(h), float(event.y - ry1) + self._drag_offset[1]))
-            if 0 <= self._dragging_item_idx < len(self.session.items):
-                self.session.items[self._dragging_item_idx].move_to(rel_x, rel_y)
+        _, shift = key_modifiers(event.state)
+        if self.edit.drag_to(float(event.x - self.region[0]), float(event.y - self.region[1]), shift):
+            if self.edit.stroke is not None:
+                self._draw_live_stroke()  # 畫筆畫時只更新預覽線
+            else:
                 self._redraw_annotations()
 
     def _on_left_up(self, event: tk.Event) -> None:
@@ -363,50 +271,8 @@ class CaptureOverlay:
             return
 
         if self.phase == "annotating":
-            if self._active_stroke_raw and self._tool_mode in ("pen", "highlighter"):
-                pts = list(self._active_stroke_preview or self._active_stroke_raw)
-                self._active_stroke_raw.clear()
-                self._active_stroke_preview.clear()
-                self.canvas.delete("live_stroke")
-                self._push_undo_snapshot()
-                added = self.session.add_stroke(self._tool_mode, pts)
-                if added is not None:
-                    self._selected_item_idx = len(self.session.items) - 1
-                self._redraw_annotations()
-                self._update_hint_bar()
-            if self._dragging_item_idx is not None and self._undo_stack[-1:] == [self.session.to_list()]:
-                self._undo_stack.pop()  # 只點選、沒有移動
-            self._dragging_item_idx = None
-
-    def _draw_live_stroke_on_canvas(self) -> None:
-        self.canvas.delete("live_stroke")
-        if not self.region or not self._active_stroke_preview:
-            return
-        rx1, ry1, _, _ = self.region
-        is_hl = self._tool_mode == "highlighter"
-        width_px = max(2, int(round(stroke_width_for(self._tool_mode, self.session.current_scale))))
-        color = "#FACC15" if is_hl else "#EF4444"
-        stipple = "gray50" if is_hl else ""
-
-        pts = [(rx1 + px, ry1 + py) for (px, py) in self._active_stroke_preview]
-        if len(pts) == 1:
-            r = width_px / 2.0
-            x0, y0 = pts[0]
-            self.canvas.create_oval(
-                x0 - r, y0 - r, x0 + r, y0 + r,
-                fill=color, outline="", stipple=stipple, tags="live_stroke",
-            )
-        else:
-            flat = [coord for pt in pts for coord in pt]
-            self.canvas.create_line(
-                *flat,
-                fill=color,
-                width=width_px,
-                capstyle=tk.ROUND,
-                joinstyle=tk.ROUND,
-                stipple=stipple,
-                tags="live_stroke",
-            )
+            self.edit.release()
+            self._refresh_annotations()
 
     def _draw_live_selection(self, x1: int, y1: int, x2: int, y2: int) -> None:
         self.canvas.delete("selection_box")
@@ -456,6 +322,7 @@ class CaptureOverlay:
     def _enter_annotation_phase(self, x1: int, y1: int, x2: int, y2: int) -> None:
         self.phase = "annotating"
         self.region = (x1, y1, x2, y2)
+        self.edit.width, self.edit.height = float(x2 - x1), float(y2 - y1)
         self.crop_img = self.full_img.crop((x1, y1, x2, y2))
         self.canvas.configure(cursor="tcross")
         self.canvas.delete("select_banner")
@@ -652,49 +519,45 @@ class CaptureOverlay:
         )
         self.canvas.focus_set()
 
+    def _draw_live_stroke(self) -> None:
+        stroke = self.edit.stroke
+        if not self.region or stroke is None:
+            self.canvas.delete("live_stroke")
+            return
+        rx1, ry1, _, _ = self.region
+        width = max(2, int(round(stroke_width_for(self.edit.tool, self.session.current_scale))))
+        ui.draw_live_stroke(self.canvas, [(rx1 + x, ry1 + y) for x, y in stroke.preview], self.edit.tool, width)
+
     def _set_tool_mode(self, mode: ToolMode) -> None:
-        if self._typing_text:
-            self._commit_typing_buffer()
-        self._dragging_item_idx = None
-        self._tool_mode = mode
-        self._active_stroke_raw.clear()  # 畫到一半切換工具：放棄未完成的筆畫
-        self._active_stroke_preview.clear()
-        self.canvas.delete("live_stroke")
-        self._hover_item_idx = None
+        self.edit.set_tool(mode)
         self._refresh_tool_button_styles()
-        self._update_hint_bar()
-        self._redraw_annotations()
+        self._refresh_annotations()
         self.canvas.focus_set()
 
     def _refresh_tool_button_styles(self) -> None:
-        ui.select_tool(self._tool_btns, self._tool_mode)
+        ui.select_tool(self._tool_btns, self.edit.tool)
 
     def _on_mouse_move(self, event: tk.Event) -> None:
         self._mouse_pos = (event.x, event.y)
         if self.phase != "annotating" or not self.region:
             return
-
-        if self._typing_text:
-            dist = math.hypot(event.x - self._typing_anchor_canvas[0], event.y - self._typing_anchor_canvas[1])
-            if dist > 26.0:
-                self._commit_typing_buffer()
+        if self.edit.typing_moved_away((event.x, event.y), 26.0):
+            self._refresh_annotations()
 
         rx1, ry1, rx2, ry2 = self.region
         if rx1 <= event.x <= rx2 and ry1 <= event.y <= ry2:
-            if self._tool_mode in ("pen", "highlighter"):
+            if self.edit.tool in STROKE_TOOLS:
                 new_hover = None
-                self.canvas.configure(cursor="pencil" if self._tool_mode == "pen" else "tcross")
+                self.canvas.configure(cursor="pencil" if self.edit.tool == "pen" else "tcross")
             else:
-                rel_x = float(event.x - rx1)
-                rel_y = float(event.y - ry1)
-                new_hover = self.session.hit_test(rel_x, rel_y)
+                new_hover = self.session.hit_test(float(event.x - rx1), float(event.y - ry1))
                 self.canvas.configure(cursor="fleur" if new_hover is not None else "tcross")
         else:
             new_hover = None
             self.canvas.configure(cursor="arrow")
 
-        if new_hover != self._hover_item_idx:
-            self._hover_item_idx = new_hover
+        if new_hover != self.edit.hover:
+            self.edit.hover = new_hover
             self._redraw_annotations()
 
     def _on_right_down(self, event: tk.Event) -> None:
@@ -702,51 +565,30 @@ class CaptureOverlay:
             self._cancel()
             return
         self.canvas.focus_set()
-        if self._typing_text:
-            self._typing_text = ""
-            self._redraw_annotations()
-            self._update_hint_bar()
-            return
-
-        rx1, ry1, _, _ = self.region
-        rel_x = float(event.x - rx1)
-        rel_y = float(event.y - ry1)
-        hit_idx = self.session.hit_test(rel_x, rel_y)
-        if self.session.items:
-            self._push_undo_snapshot()
-        if hit_idx is not None:
-            self.session.remove_at(hit_idx)
-            self._selected_item_idx = None
-            self._hover_item_idx = None
-        else:
-            self.session.undo_last()
-            self._selected_item_idx = len(self.session.items) - 1 if self.session.items else None
-        self._redraw_annotations()
-        self._update_hint_bar()
+        if not self.edit.cancel_typing():
+            # 右鍵點在圖層上刪除該圖層，點在空白處刪除最後一個圖層。
+            rx1, ry1, _, _ = self.region
+            hit = self.session.hit_test(float(event.x - rx1), float(event.y - ry1))
+            if hit is not None:
+                self.edit.delete(hit, select_last=False)
+            else:
+                self.edit.remove_last()
+        self._refresh_annotations()
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
         if self.phase != "annotating" or not self.region:
             return
-        steps = 1 if event.delta > 0 else -1
         rx1, ry1, _, _ = self.region
-        rel_x = float(event.x - rx1)
-        rel_y = float(event.y - ry1)
-        hit_idx = None if self._typing_text else self.session.hit_test(rel_x, rel_y)
-        if hit_idx is None:
-            hit_idx = self._selected_item_idx
-        if hit_idx is not None:
-            self._push_undo_snapshot()
-        self.session.adjust_scale(steps, target_index=hit_idx)
-        self._redraw_annotations()
-        self._update_hint_bar()
+        hit = None if self.edit.typing else self.session.hit_test(float(event.x - rx1), float(event.y - ry1))
+        self.edit.resize(hit if hit is not None else self.edit.selected, 1 if event.delta > 0 else -1)
+        self._refresh_annotations()
 
     def _on_canvas_key(self, event: tk.Event) -> str | None:
         keysym = event.keysym
-        ctrl_held = (int(event.state) & 0x0004) != 0
-        shift_held = (int(event.state) & 0x0001) != 0
+        ctrl, _ = key_modifiers(event.state)
 
         if self.phase == "selecting":
-            if ctrl_held and keysym.lower() == "a":
+            if ctrl and keysym.lower() == "a":
                 self._enter_annotation_phase(0, 0, self.vw, self.vh)
                 return "break"
             return None
@@ -754,148 +596,56 @@ class CaptureOverlay:
         if keysym in ("Return", "KP_Enter"):
             self._finish_and_save()
             return "break"
-
-        if keysym == "F2" or (ctrl_held and keysym.lower() == "r"):
+        if keysym == "F2" or (ctrl and keysym.lower() == "r"):
             self._prompt_custom_name()
             return "break"
-
-        if ctrl_held and keysym.lower() == "z":
-            self._undo_action()
-            return "break"
-
-        if ctrl_held and keysym.lower() == "c":
+        if ctrl and keysym.lower() == "c":
             self._copy_ocr_box_text()
             return "break"
-
-        if not self._typing_text and self._selected_item_idx is not None and self.region:
-            if keysym in ("Left", "Right", "Up", "Down"):
-                step = 10.0 if shift_held else 1.0
-                dx = -step if keysym == "Left" else (step if keysym == "Right" else 0.0)
-                dy = -step if keysym == "Up" else (step if keysym == "Down" else 0.0)
-                rx1, ry1, rx2, ry2 = self.region
-                self._push_undo_snapshot()
-                if self.session.nudge_at(self._selected_item_idx, dx, dy, rx2 - rx1, ry2 - ry1):
-                    self._redraw_annotations()
-                    return "break"
-            if keysym == "Delete":
-                self._push_undo_snapshot()
-                self.session.remove_at(self._selected_item_idx)
-                self._selected_item_idx = len(self.session.items) - 1 if self.session.items else None
-                self._redraw_annotations()
-                self._update_hint_bar()
-                return "break"
-
-        if keysym == "BackSpace":
-            if self._typing_text:
-                self._typing_text = self._typing_text[:-1]
-                self._redraw_annotations()
-                self._update_hint_bar()
-            elif self.session.items:
-                self._push_undo_snapshot()
-                self.session.undo_last()
-                self._selected_item_idx = len(self.session.items) - 1 if self.session.items else None
-                self._redraw_annotations()
-                self._update_hint_bar()
-            return "break"
-
-        if keysym in ("space", "Tab"):
-            if self._typing_text:
-                self._commit_typing_buffer()
-            return "break"
-
-        if not self._typing_text and not ctrl_held:
-            low_k = keysym.lower()
-            if low_k in ("b", "v"):
-                self._set_tool_mode("badge")
-                return "break"
-            if low_k in ("p", "r"):
-                self._set_tool_mode("pen")
-                return "break"
-            if low_k in ("h", "m"):
-                self._set_tool_mode("highlighter")
-                return "break"
-            # Tk 8.6 回報 bracketleft／bracketright，Tk 9 直接回報 [ ]
-            if keysym in ("bracketleft", "bracketright", "[", "]") and self.region:
-                rel_x = float(self._mouse_pos[0] - self.region[0])
-                rel_y = float(self._mouse_pos[1] - self.region[1])
-                steps = 1 if keysym in ("bracketright", "]") else -1
-                hit_idx = self.session.hit_test(rel_x, rel_y)
-                if hit_idx is not None:
-                    self._push_undo_snapshot()
-                self.session.adjust_scale(steps, target_index=hit_idx)
-                self._redraw_annotations()
-                self._update_hint_bar()
-                return "break"
-
-        ch = _NUMPAD_MAP.get(keysym) or (event.char if event.char and len(event.char) == 1 else "")
-        if not ch or ctrl_held:
+        if not self.region:
             return None
 
-        if not self._typing_text:
-            if ch in AnnotationSession.ALLOWED_START_CHARS and self.region:
-                rx1, ry1, rx2, ry2 = self.region
-                mx = max(rx1 + 14, min(rx2 - 14, self._mouse_pos[0]))
-                my = max(ry1 + 14, min(ry2 - 14, self._mouse_pos[1]))
-                self._typing_rel_pos = (float(mx - rx1), float(my - ry1))
-                self._typing_anchor_canvas = self._mouse_pos
-                self._typing_text = ch
-                self._redraw_annotations()
-                self._update_hint_bar()
-                return "break"
-        else:
-            if ch in AnnotationSession.ALLOWED_BODY_CHARS and len(self._typing_text) < 24:
-                self._typing_text += ch
-                self._redraw_annotations()
-                self._update_hint_bar()
-                return "break"
-
-        return None
-
-    def _commit_typing_buffer(self) -> None:
-        if not self._typing_text:
-            return
-        text_val = self._typing_text
-        rx, ry = self._typing_rel_pos
-        self._typing_text = ""
-        self._push_undo_snapshot()
-        added = self.session.add_number_label(text_val, rx, ry)
-        if added is not None:
-            self._selected_item_idx = len(self.session.items) - 1
-        self._redraw_annotations()
-        self._update_hint_bar()
+        rx1, ry1, rx2, ry2 = self.region
+        mx, my = self._mouse_pos
+        typing_at = (float(max(rx1 + 14, min(rx2 - 14, mx)) - rx1), float(max(ry1 + 14, min(ry2 - 14, my)) - ry1))
+        action = self.edit.handle_key(keysym, event.char, event.state, (float(mx - rx1), float(my - ry1)),
+                                      typing_at, self._mouse_pos)
+        if action == "tool":
+            self._refresh_tool_button_styles()
+        elif not action and keysym == "BackSpace":
+            self.edit.remove_last()  # 沒有輸入中時，Backspace 刪除最後一個圖層
+            action = "delete"
+        elif not action and keysym in ("space", "Tab"):
+            return "break"
+        if not action:
+            return None
+        self._refresh_annotations()
+        if action == "undo":
+            self.canvas.focus_set()
+        return "break"
 
     def _undo_action(self) -> None:
-        if self._active_stroke_raw:
-            self._active_stroke_raw.clear()
-            self._active_stroke_preview.clear()
-            self.canvas.delete("live_stroke")
-        elif self._typing_text:
-            self._typing_text = ""
-        elif self._undo_stack:
-            self.session.load_list(self._undo_stack.pop())
-            self._hover_item_idx = None
-            self._dragging_item_idx = None
-            self._selected_item_idx = len(self.session.items) - 1 if self.session.items else None
-        self._redraw_annotations()
-        self._update_hint_bar()
+        self.edit.undo()
+        self._refresh_annotations()
         self.canvas.focus_set()
 
     def _update_hint_bar(self) -> None:
         nxt = self.session.next_badge_number()
         name_part = f"檔名：{self._custom_name}" if self._custom_name else "F2 命名"
-        if self._typing_text:
-            self._hint_var.set(f"輸入中「{self._typing_text}」 · 移開滑鼠定案")
-        elif self._tool_mode == "pen":
+        if self.edit.typing is not None:
+            self._hint_var.set(f"輸入中「{self.edit.typing.text}」 · 移開滑鼠定案")
+        elif self.edit.tool == "pen":
             self._hint_var.set(f"拖曳畫紅線（按住 Shift 畫直線） · 滾輪粗細 · {name_part}")
-        elif self._tool_mode == "highlighter":
+        elif self.edit.tool == "highlighter":
             self._hint_var.set(f"拖曳畫螢光筆（按住 Shift 畫水平直線） · 滾輪粗細 · {name_part}")
         else:
             self._hint_var.set(f"左鍵標 [{nxt}] · 敲數字鍵輸入 · 按住拖曳 · {name_part}")
 
     def _prompt_custom_name(self) -> None:
         """擷圖當下按 F2 預先命名，按 Enter 暫存時直接使用此檔名。"""
-        if self._typing_text:
-            self._commit_typing_buffer()
+        if self.edit.typing is not None:
+            self.edit.commit_typing()
+            self._refresh_annotations()
         s = self.ui_scale
         border_px = max(1, int(round(s)))
 
@@ -964,62 +714,27 @@ class CaptureOverlay:
         entry.focus_set()
         entry.selection_range(0, "end")
 
+    def _refresh_annotations(self) -> None:
+        """圖層、筆畫預覽與提示列一起更新。"""
+        self._redraw_annotations()
+        self._draw_live_stroke()
+        self._update_hint_bar()
+
     def _redraw_annotations(self) -> None:
         self.canvas.delete("annot_item")
-        self._annot_sprite_tks.clear()
         if not self.region:
+            self._annot_sprite_tks = []
             return
-        rx1, ry1, _, _ = self.region
-
-        for idx in self.session.ordered_indices_for_render():
-            item = self.session.items[idx]
-            sprite = get_item_sprite(item, hex_color=self.session.badge_color, active_typing=False)
-            tk_img = ImageTk.PhotoImage(sprite)
-            self._annot_sprite_tks.append(tk_img)
-            cx = int(round(rx1 + item.x))
-            cy = int(round(ry1 + item.y))
-            self.canvas.create_image(cx, cy, image=tk_img, anchor="center", tags="annot_item")
-
-            if idx == self._selected_item_idx or idx == self._hover_item_idx:
-                hw = sprite.width // 2 + 3
-                hh = sprite.height // 2 + 3
-                outline_color = "#FACC15" if idx == self._selected_item_idx else "#38BDF8"
-                self.canvas.create_rectangle(
-                    cx - hw,
-                    cy - hh,
-                    cx + hw,
-                    cy + hh,
-                    outline=outline_color,
-                    width=2,
-                    dash=(3, 2),
-                    tags="annot_item",
-                )
-
-        if self._typing_text:
-            preview_item = AnnotationItem(
-                kind="number",
-                text=self._typing_text,
-                x=self._typing_rel_pos[0],
-                y=self._typing_rel_pos[1],
-                scale=self.session.current_scale,
-            )
-            sprite = get_item_sprite(preview_item, hex_color=self.session.badge_color, active_typing=True)
-            tk_img = ImageTk.PhotoImage(sprite)
-            self._annot_sprite_tks.append(tk_img)
-            self.canvas.create_image(
-                int(round(rx1 + preview_item.x)),
-                int(round(ry1 + preview_item.y)),
-                image=tk_img,
-                anchor="center",
-                tags="annot_item",
-            )
+        self._annot_sprite_tks = ui.draw_layers(
+            self.canvas, self.edit, self.region[:2], 1.0, self._sprite_cache,
+            pad=3, outline=2, dash=(3, 2), tag="annot_item",
+        )
+        self.canvas.tag_raise("live_stroke")
 
     # ---------------- 完成暫存 / 取消 ----------------
     def _on_escape(self, _event: tk.Event | None = None) -> str:
-        if self.phase == "annotating" and self._typing_text:
-            self._typing_text = ""
-            self._redraw_annotations()
-            self._update_hint_bar()
+        if self.phase == "annotating" and self.edit.cancel_typing():
+            self._refresh_annotations()
             return "break"
         self._cancel()
         return "break"
@@ -1027,8 +742,8 @@ class CaptureOverlay:
     def _finish_and_save(self) -> None:
         if self._closed or self.crop_img is None:
             return
-        if self._typing_text:
-            self._commit_typing_buffer()
+        self.edit.finish_gesture()
+        self._refresh_annotations()
 
         final_img = self.session.render_onto_image(self.crop_img)
         copied = copy_image_to_clipboard(final_img)
