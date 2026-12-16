@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import queue
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import messagebox
@@ -58,6 +59,8 @@ class QuickNumSnapApp:
 
         self._active_overlay: CaptureOverlay | None = None
         self._capture_pending: bool = False
+        self._saved_ocr: list[threading.Event] = []
+        self._quit_deadline: float | None = None
         self._editor_was_visible_before_capture: bool = False
         self._history_win: HistoryWindow | None = None
         self._tray_host: Win32TrayAndHotkeyHost | None = None
@@ -124,7 +127,7 @@ class QuickNumSnapApp:
         self.root.after(40, self._poll_commands)
 
     def trigger_capture(self) -> None:
-        if self._active_overlay is not None or self._capture_pending:
+        if self._quit_deadline is not None or self._active_overlay is not None or self._capture_pending:
             return
 
         # 若編輯視窗目前開著，先暫時隱藏 150ms 再擷取螢幕，避免拍到視窗本身
@@ -157,8 +160,14 @@ class QuickNumSnapApp:
         if self._history_win is not None and self._history_win.win.winfo_exists():
             self._history_win.notify_ocr_updated(txt_path, text)
 
+    def _remember_saved_ocr(self, result: CaptureResult | None) -> None:
+        self._saved_ocr = [event for event in self._saved_ocr if not event.is_set()]
+        if result is not None and result.ocr_done is not None and not result.ocr_done.is_set():
+            self._saved_ocr.append(result.ocr_done)
+
     def _on_capture_done(self, result: CaptureResult | None) -> None:
         self._active_overlay = None
+        self._remember_saved_ocr(result)
         if result is not None:
             if self.config.open_editor_after_capture or self._editor_was_visible_before_capture:
                 self._open_editor_window(select_stem=result.saved.stem)
@@ -168,12 +177,13 @@ class QuickNumSnapApp:
     def _start_capture_once(self) -> None:
         def _done(res: CaptureResult | None) -> None:
             self._active_overlay = None
+            self._remember_saved_ocr(res)
             if res is not None and self.config.open_editor_after_capture:
                 self._open_editor_window(select_stem=res.saved.stem)
                 if self._history_win is not None:
                     self._history_win.win.protocol("WM_DELETE_WINDOW", self._quit_app)
             else:
-                self.root.after(150, self._quit_app)
+                self.root.after_idle(self._quit_app)
 
         self._active_overlay = CaptureOverlay(
             root=self.root,
@@ -199,7 +209,20 @@ class QuickNumSnapApp:
             self._history_win.win.protocol("WM_DELETE_WINDOW", self._history_win.win.withdraw)
 
     def _quit_app(self) -> None:
+        if self._quit_deadline is not None:
+            return
         logger.info("QuickNumSnap 收到結束指令")
+        # 等已存檔的 OCR 寫回。持續處理 Tk 事件，否則工作執行緒的 after 會卡住。
+        self._quit_deadline = time.monotonic() + self.ocr_worker.startup_timeout_sec + 2 * self.ocr_worker.request_timeout_sec
+        self._finish_quit()
+
+    def _finish_quit(self) -> None:
+        if any(not event.is_set() for event in self._saved_ocr):
+            if self._quit_deadline is not None and time.monotonic() < self._quit_deadline:
+                self.root.after(50, self._finish_quit)
+                return
+            logger.warning("等候已儲存擷圖的 OCR 逾時")
+        self._quit_deadline = None
         if self._history_win is not None and self._history_win.win.winfo_exists():
             self._history_win.flush_pending_edits()
         if self._tray_host is not None:

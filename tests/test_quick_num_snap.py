@@ -208,6 +208,28 @@ class TestSafetyRegression(unittest.TestCase):
             existing.close.assert_called_once()
             guard.close.assert_called_once()
 
+    def test_once_waits_for_pending_ocr_before_shutdown(self):
+        from quick_num_snap import __main__ as app
+        from quick_num_snap.capture_overlay import CaptureResult
+        from unittest.mock import Mock
+
+        config = AppConfig(ocr_enabled=False, open_editor_after_capture=False)
+        root = Mock()
+        with patch.object(app.tk, "Tk", return_value=root), patch.object(app, "CaptureOverlay") as overlay:
+            instance = app.QuickNumSnapApp(config, mode="once")
+            self.addCleanup(instance._cleanup)
+            instance._start_capture_once()
+            saved = self.save("A")
+            done = threading.Event()
+            overlay.call_args.kwargs["on_complete"](CaptureResult(saved, True, 0, done))
+            root.after_idle.call_args.args[0]()
+            root.destroy.assert_not_called()
+            update_capture_text(saved.txt_path, "辨識完成")
+            done.set()
+            root.after.call_args.args[1]()
+            root.destroy.assert_called_once()
+            self.assertEqual(saved.txt_path.read_text(encoding="utf-8"), "辨識完成")
+
     def test_ocr_queue_timeout_does_not_write_screenshot(self):
         worker = WindowsOcrWorker()
         self.addCleanup(worker.close)

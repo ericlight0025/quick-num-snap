@@ -112,7 +112,10 @@ class HistoryWindow:
         self._typing_img_pos: tuple[float, float] = (0.0, 0.0)
         self._typing_anchor_canvas: tuple[int, int] = (0, 0)
 
+        self._front_timer: str | None = None
+        self._status_timer: str | None = None
         self.win = tk.Toplevel(self.root)
+        self.win.bind("<Destroy>", self._cancel_timers, add="+")
         self.win.title("Quick Num Snap")
         self._apply_default_large_geometry()
         self.win.configure(bg="#0D1017")
@@ -150,13 +153,21 @@ class HistoryWindow:
     def is_visible(self) -> bool:
         return bool(self.win.winfo_exists() and self.win.state() != "withdrawn")
 
+    def _cancel_timers(self, event: tk.Event) -> None:
+        if event.widget is self.win:
+            for timer in (self._front_timer, self._status_timer):
+                if timer:
+                    self.win.after_cancel(timer)
+
     def bring_to_front(self) -> None:
         if not self.win.winfo_exists():
             return
         self.win.deiconify()
         self.win.lift()
         self.win.attributes("-topmost", True)
-        self.win.after(260, lambda: self.win.winfo_exists() and self.win.attributes("-topmost", False))
+        if self._front_timer:
+            self.win.after_cancel(self._front_timer)
+        self._front_timer = self.win.after(260, lambda: self.win.winfo_exists() and self.win.attributes("-topmost", False))
         self.win.focus_force()
         self.editor_canvas.focus_set()
 
@@ -1696,4 +1707,6 @@ class HistoryWindow:
     def _flash_status(self, msg: str, is_error: bool = False) -> None:
         self._status_lbl.configure(fg="#F87171" if is_error else "#34D399")
         self._status_var.set(msg)
-        self.win.after(2200, lambda: self.win.winfo_exists() and self._status_var.set(""))
+        if self._status_timer:
+            self.win.after_cancel(self._status_timer)
+        self._status_timer = self.win.after(2200, lambda: self.win.winfo_exists() and self._status_var.set(""))

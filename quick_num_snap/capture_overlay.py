@@ -55,6 +55,7 @@ class CaptureResult:
     saved: SavedCapture
     copied_to_clipboard: bool
     annotation_count: int
+    ocr_done: threading.Event | None = None
 
 
 class OcrSaveCoordinator:
@@ -141,6 +142,8 @@ class CaptureOverlay:
 
         self.phase: str = "selecting"
         self._closed = False
+        self._ocr_done: threading.Event | None = None
+        self._copy_reset: str | None = None
 
         self._drag_start: tuple[int, int] | None = None
         self.region: tuple[int, int, int, int] | None = None
@@ -462,7 +465,7 @@ class CaptureOverlay:
         self._update_hint_bar()
 
         if self.config.ocr_enabled:
-            self.ocr_worker.recognize_async(self.crop_img, self._on_ocr_finished_threadsafe)
+            self._ocr_done = self.ocr_worker.recognize_async(self.crop_img, self._on_ocr_finished_threadsafe)
         else:
             self._ui_applied_ocr = True
             self._status_var.set("OCR 已停用")
@@ -784,7 +787,9 @@ class CaptureOverlay:
         else:
             logger.warning("複製 OCR 文字至剪貼簿失敗")
             self._btn_copy_text.configure(text="複製失敗", bg="#B91C1C", fg="#FFFFFF")
-        self.top.after(
+        if self._copy_reset:
+            self.top.after_cancel(self._copy_reset)
+        self._copy_reset = self.top.after(
             1200,
             lambda: (not self._closed) and self._btn_copy_text.configure(text=orig, bg="#232A3B", fg="#E2E8F0"),
         )
@@ -1223,6 +1228,7 @@ class CaptureOverlay:
             saved=saved,
             copied_to_clipboard=copied,
             annotation_count=len(self.session.items),
+            ocr_done=self._ocr_done if not self._ocr_coord.user_edited else None,
         )
         self._close_window()
         if self.on_complete:
@@ -1237,6 +1243,8 @@ class CaptureOverlay:
 
     def _close_window(self) -> None:
         self._closed = True
+        if self._copy_reset:
+            self.top.after_cancel(self._copy_reset)
         try:
             self.top.destroy()
         except Exception:
