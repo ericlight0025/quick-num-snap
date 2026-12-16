@@ -42,6 +42,24 @@ class UiTestCase(unittest.TestCase):
         self.addCleanup(lambda: self.assertEqual(self.errors, []))
         self.addCleanup(self._destroy_root)
 
+    def assert_buttons_fit(self, parent: tk.Widget, expected: list[str]) -> None:
+        # 檢查實際配置大小，不能只驗證按鈕物件存在或可 invoke。
+        pending = [parent]
+        found = set()
+        while pending:
+            w = pending.pop()
+            pending.extend(w.winfo_children())
+            if isinstance(w, tk.Button):
+                for label in expected:
+                    if label in w.cget("text"):
+                        found.add(label)
+                        self.assertTrue(w.winfo_ismapped(), label)
+                        self.assertGreaterEqual(w.winfo_width(), w.winfo_reqwidth(), label)
+                        self.assertGreaterEqual(w.winfo_height(), w.winfo_reqheight(), label)
+                        self.assertLessEqual(w.winfo_rootx() + w.winfo_width(),
+                                             parent.winfo_rootx() + parent.winfo_width(), label)
+        self.assertEqual(found, set(expected))
+
     def _destroy_root(self) -> None:
         try:
             self.root.destroy()
@@ -92,6 +110,16 @@ class TestOverlayFeatures(UiTestCase):
             self.drag(ov.canvas, (50, 50), (650, 350))
             self.assertEqual(ov.region, (50, 50, 650, 350))
         return ov
+
+    def test_long_hint_preserves_capture_and_ocr_controls(self) -> None:
+        with patch("quick_num_snap.capture_overlay.get_system_dpi_scale", return_value=1.5):
+            ov = self.open()
+        ov._custom_name = "很長的檔名" * 20
+        ov._update_hint_bar()
+        ov._status_var.set("辨識結果" * 50)
+        self.root.update()
+        self.assert_buttons_fit(ov._panel_frame, ["復原", "完成暫存", "取消", "複製文字", "螢光筆"])
+        ov._cancel()
 
     def test_selection_reverse_drag_tiny_and_ctrl_a(self) -> None:
         ov = self.open(select=False)
@@ -333,6 +361,44 @@ class TestEditorFeatures(UiTestCase):
     def on_disk(self) -> list[str]:
         cap = self.hw.captures[self.hw._selected_capture_idx]
         return [i.text or i.kind for i in load_capture_layers(cap)[1].items]
+
+    def test_compact_layout_respects_work_area_and_long_names(self) -> None:
+        with patch("quick_num_snap.history_window.monitor_bounds", return_value=(0, 0, 1024, 720)), \
+                patch("quick_num_snap.history_window.get_system_dpi_scale", return_value=1.5):
+            hw = HistoryWindow(self.root, self.cfg, on_trigger_capture=lambda: None, on_quit_app=lambda: None)
+        hw._file_var.set("超長檔名" * 40)
+        hw.win.update()
+        self.assertLessEqual(hw.win.winfo_rootx() + hw.win.winfo_width(), 1024)
+        self.assertLessEqual(hw.win.winfo_rooty() + hw.win.winfo_height(), 720)
+        hw.win.geometry("%dx%d" % hw.win.minsize())
+        hw.win.update()
+        self.assert_buttons_fit(hw.win, ["擷取新圖", "暫存匣", "結束常駐", "復原", "清空標註",
+                                         "複製圖片", "複製文字", "儲存修改", "改名", "螢光筆"])
+        self.assertGreater(hw.editor_canvas.winfo_height(), 100)
+        self.assertGreater(hw.text_box.winfo_height(), 30)
+
+    def test_layer_list_uses_paint_order_and_survives_undo_and_switch(self) -> None:
+        hw = self.open(("甲", "乙"))
+        self.click(self.c, *self.at(120, 120))
+        hw._tool_btns["highlighter"].invoke()
+        self.drag(self.c, self.at(60, 120), self.at(200, 120))
+        self.assertEqual(self.on_disk(), ["1", "highlighter"])
+        box = hw._layer_list
+        self.assertIn("序號", box.get(0))
+        self.assertIn("螢光筆", box.get(1))
+        x, y, width, height = box.bbox(0)
+        self.click(box, x + width // 2, y + height // 2)
+        self.assertEqual(hw._selected_layer_idx, 0)
+        self.assertEqual(self.root.focus_get(), self.c)
+        self.key(self.c, "Delete")
+        self.assertEqual(self.on_disk(), ["highlighter"])
+        self.key(self.c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["1", "highlighter"])
+        self.assertEqual(box.size(), 2)
+        hw._on_card_click(1)
+        self.assertEqual(hw._layer_indices, [])
+        self.assertEqual(box.curselection(), ())
+        self.assertIn("尚無標註", box.get(0))
 
     def test_every_edit_persists_and_syncs_clipboard(self) -> None:
         hw, c = self.open(), self.c

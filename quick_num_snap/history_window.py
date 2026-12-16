@@ -9,6 +9,7 @@ from typing import Callable
 
 from PIL import Image, ImageTk
 
+from . import __version__, studio as ui
 from .annotator import (
     AnnotationItem,
     AnnotationSession,
@@ -30,6 +31,7 @@ from .win32_bridge import (
     copy_image_to_clipboard,
     copy_text_to_clipboard,
     get_system_dpi_scale,
+    monitor_bounds,
     set_ime_enabled,
 )
 
@@ -71,13 +73,13 @@ class HistoryWindow:
         self.config = config
         self.on_trigger_capture = on_trigger_capture
         self.on_quit_app = on_quit_app
-        self.ui_scale = get_system_dpi_scale()
+        self._dpi_scale = self.ui_scale = get_system_dpi_scale()
 
         self.captures: list[SavedCapture] = []
         self._selected_capture_idx: int | None = None
 
         self._base_img: Image.Image | None = None
-        dpi_default_scale = round(config.default_scale * max(1.0, self.ui_scale * 0.85), 2)
+        dpi_default_scale = round(config.default_scale * max(1.0, self._dpi_scale * 0.85), 2)
         self._session = AnnotationSession(default_scale=dpi_default_scale, badge_color=config.badge_color)
         self._undo_stack: list[list[dict]] = []
 
@@ -118,21 +120,24 @@ class HistoryWindow:
         self.win.bind("<Destroy>", self._cancel_timers, add="+")
         self.win.title("Quick Num Snap")
         self._apply_default_large_geometry()
-        self.win.configure(bg="#0D1017")
+        self.win.configure(bg=ui.CANVAS)
         self._build_ui()
         self._bind_window_shortcuts()
         self.refresh_list()
         self.bring_to_front()
 
     def _apply_default_large_geometry(self) -> None:
-        s = self.ui_scale
-        sw = max(1280, self.win.winfo_screenwidth())
-        sh = max(768, self.win.winfo_screenheight())
-        win_w = max(int(1020 * s), min(sw - int(80 * s), int(sw * 0.84)))
-        win_h = max(int(680 * s), min(sh - int(90 * s), int(sh * 0.85)))
-        pos_x = max(0, (sw - win_w) // 2)
-        pos_y = max(0, (sh - win_h) // 2 - int(14 * s))
-        self.win.minsize(min(win_w, int(920 * s)), min(win_h, int(600 * s)))
+        # 視窗使用主螢幕扣掉工作列後的空間；擷圖座標及標記尺寸仍使用實體像素。
+        desktop = (0, 0, self.win.winfo_screenwidth(), self.win.winfo_screenheight())
+        left, top, right, bottom = monitor_bounds(0, 0, desktop, work_area=True)
+        sw, sh = right - left, bottom - top
+        dpi = self.ui_scale
+        win_w = min(round(sw * 0.94), round(1460 * dpi))
+        win_h = min(sh - round(58 * dpi), round(980 * dpi))
+        s = self.ui_scale = min(dpi, win_w / 820, win_h / 510)
+        pos_x = left + (sw - win_w) // 2
+        pos_y = top + max(0, (sh - win_h - round(36 * dpi)) // 2)
+        self.win.minsize(round(820 * s), round(510 * s))
         self.win.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
 
     def _bind_window_shortcuts(self) -> None:
@@ -194,164 +199,89 @@ class HistoryWindow:
                 break
         self._rebuild_listbox_labels_preserve_selection()
 
-    # ---------------- 統一設計元件工廠 ----------------
-    def _make_button(
-        self,
-        parent: tk.Misc,
-        text: str,
-        command: Callable[[], object],
-        variant: str = "secondary",
-        padx_scale: float | None = None,
-    ) -> tk.Button:
-        s = self.ui_scale
-        if variant == "primary":
-            bg, fg, abg = "#2563EB", "#FFFFFF", "#3B82F6"
-            font_spec = ("Microsoft JhengHei UI", 9, "bold")
-            px = int((padx_scale or 16) * s)
-        elif variant == "subtle":
-            bg, fg, abg = "#1C2232", "#CBD5E1", "#2B344A"
-            font_spec = ("Microsoft JhengHei UI", 9)
-            px = int((padx_scale or 11) * s)
-        elif variant == "danger_subtle":
-            bg, fg, abg = "#251B24", "#FDA4AF", "#3F222E"
-            font_spec = ("Microsoft JhengHei UI", 9)
-            px = int((padx_scale or 12) * s)
-        else:
-            bg, fg, abg = "#232A3B", "#E2E8F0", "#313B52"
-            font_spec = ("Microsoft JhengHei UI", 9)
-            px = int((padx_scale or 13) * s)
-
-        return tk.Button(
-            parent,
-            text=text,
-            command=lambda: command(),
-            bg=bg,
-            fg=fg,
-            activebackground=abg,
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            highlightthickness=0,
-            padx=px,
-            pady=int(5 * s),
-            cursor="hand2",
-            font=font_spec,
-        )
-
     def _build_ui(self) -> None:
         s = self.ui_scale
-        border_px = max(1, int(round(s)))
-        btn_gap = int(8 * s)
+        gap = round(8 * s)
 
-        # ===== 1. 頂部全域導覽列 =====
-        header = tk.Frame(self.win, bg="#151A25", padx=int(20 * s), pady=int(11 * s))
+        # 操作鈕先配置，長檔名只使用剩餘空間。
+        header = tk.Frame(self.win, bg=ui.PANEL, padx=gap * 2, pady=gap + 2)
         header.pack(fill="x")
-
-        title_box = tk.Frame(header, bg="#151A25")
-        title_box.pack(side="left", fill="y")
-
-        tk.Label(
-            title_box,
-            text="Quick Num Snap",
-            bg="#151A25",
-            fg="#F8FAFC",
-            font=("Segoe UI", 12, "bold"),
-        ).pack(side="left")
-
-        tk.Label(
-            title_box,
-            text="   |   ",
-            bg="#151A25",
-            fg="#334155",
-            font=("Segoe UI", 10),
-        ).pack(side="left")
-
-        tk.Label(
-            title_box,
-            text="PrtSc 擷圖  ·  序號(B) / 紅筆(P) / 螢光筆(H)  ·  數字鍵打多位數  ·  滾輪縮放  ·  F2 改名",
-            bg="#151A25",
-            fg="#94A3B8",
-            font=("Microsoft JhengHei UI", 9),
-        ).pack(side="left")
-
-        if self.on_quit_app:
-            self._make_button(header, "結束常駐", self.on_quit_app, variant="danger_subtle").pack(
-                side="right", padx=(btn_gap, 0)
-            )
-
-        self._make_button(header, "開啟暫存匣", self._open_folder, variant="secondary").pack(
-            side="right", padx=(btn_gap, 0)
-        )
-
+        ui.symbol(header, "capture", round(25 * s)).pack(side="left")
+        tk.Label(header, text="Quick Num Snap", bg=ui.PANEL, fg=ui.TEXT,
+                 font=("Segoe UI", -round(16 * s), "bold")).pack(side="left", padx=gap)
         if self.on_trigger_capture:
-            self._make_button(header, "擷取新圖 (PrtSc)", self._capture_now, variant="primary").pack(
-                side="right"
-            )
+            ui.button(header, "擷取新圖   PrtSc", self._capture_now, s, glyph="capture",
+                      tone="primary").pack(side="right", padx=(gap, 0))
+        ui.button(header, "暫存匣", self._open_folder, s, glyph="folder", tone="quiet").pack(side="right")
+        self._file_var = tk.StringVar()
+        file_label = tk.Label(header, textvariable=self._file_var, bg=ui.PANEL, fg=ui.MUTED,
+                              font=ui.font(s, 12), anchor="w", cursor="hand2")
+        file_label.pack(side="left", fill="x", expand=True, padx=gap)
+        file_label.bind("<Button-1>", lambda _e: self._prompt_rename())
+        tk.Frame(self.win, bg=ui.LINE, height=1).pack(fill="x")
 
-        tk.Frame(self.win, bg="#232B3E", height=border_px).pack(fill="x")
+        footer = tk.Frame(self.win, bg=ui.SURFACE, padx=gap, pady=2)
+        footer.pack(side="bottom", fill="x")
+        if self.on_quit_app:
+            ui.button(footer, "結束常駐", self.on_quit_app, s, tone="quiet",
+                      color=ui.MUTED).pack(side="right")
+        tk.Label(footer, text=f"v{__version__}", bg=ui.SURFACE, fg=ui.MUTED,
+                 font=ui.font(s, 11)).pack(side="right", padx=gap)
+        self._status_var = tk.StringVar()
+        self._status_lbl = tk.Label(footer, textvariable=self._status_var, bg=ui.SURFACE,
+                                    font=ui.font(s, 12), anchor="w")
+        self._status_lbl.pack(side="left")
+        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   滾輪縮放   ·   空白鍵＋拖曳平移   ·   Ctrl+Z 復原",
+                 bg=ui.SURFACE, fg=ui.MUTED, anchor="w", font=ui.font(s, 11))
+        self._shortcuts.pack(side="left", fill="x", expand=True, padx=gap)
+        tk.Frame(self.win, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
 
-        # ===== 2. 主工作區 =====
-        body = tk.Frame(self.win, bg="#0D1017", padx=int(18 * s), pady=int(16 * s))
-        body.pack(fill="both", expand=True)
-
-        # --- 左欄：暫存紀錄卡片 ---
-        left_card = tk.Frame(
-            body,
-            bg="#131823",
-            width=int(340 * s),
-            highlightbackground="#232B3E",
-            highlightthickness=border_px,
-        )
-        left_card.pack(side="left", fill="y", padx=(0, int(14 * s)))
-        left_card.pack_propagate(False)
-
-        left_header = tk.Frame(left_card, bg="#181E2C", padx=int(14 * s), pady=int(10 * s))
+        # 左側依序顯示暫存縮圖及目前圖片的圖層，兩份清單獨立捲動。
+        sidebar = tk.Frame(self.win, bg=ui.PANEL, width=round(240 * s))
+        sidebar.pack(side="left", fill="y")
+        sidebar.pack_propagate(False)
+        tk.Frame(self.win, bg=ui.LINE, width=1).pack(side="left", fill="y")
+        left_header = tk.Frame(sidebar, bg=ui.PANEL, padx=gap + 3, pady=gap)
         left_header.pack(fill="x")
+        tk.Label(left_header, text="暫存紀錄", bg=ui.PANEL, fg=ui.TEXT,
+                 font=ui.font(s, 13, True)).pack(side="left")
+        self._count_var = tk.StringVar()
+        tk.Label(left_header, textvariable=self._count_var, bg=ui.PANEL, fg=ui.MUTED,
+                 font=ui.font(s, 12)).pack(side="left", padx=3)
+        ui.button(left_header, "重新整理", self.refresh_list, s, tone="quiet",
+                  color=ui.MUTED).pack(side="right")
 
-        tk.Label(
-            left_header,
-            text="暫存紀錄",
-            bg="#181E2C",
-            fg="#E2E8F0",
-            font=("Microsoft JhengHei UI", 10, "bold"),
-        ).pack(side="left")
-
-        self._count_var = tk.StringVar(value="(0)")
-        tk.Label(
-            left_header,
-            textvariable=self._count_var,
-            bg="#181E2C",
-            fg="#64748B",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side="left", padx=(int(6 * s), 0))
-
-        self._make_button(left_header, "重新整理", self.refresh_list, variant="subtle", padx_scale=10).pack(
-            side="right", padx=(int(6 * s), 0)
+        layers = tk.Frame(sidebar, bg=ui.PANEL, height=round(194 * s))
+        layers.pack(side="bottom", fill="x")
+        layers.pack_propagate(False)
+        tk.Frame(layers, bg=ui.LINE, height=1).pack(fill="x")
+        layer_header = tk.Frame(layers, bg=ui.PANEL, padx=gap + 3, pady=gap)
+        layer_header.pack(fill="x")
+        ui.symbol(layer_header, "layers", round(17 * s)).pack(side="left")
+        self._layer_count = tk.StringVar()
+        tk.Label(layer_header, textvariable=self._layer_count, bg=ui.PANEL, fg=ui.TEXT,
+                 font=ui.font(s, 13, True)).pack(side="left", padx=gap)
+        ui.button(layer_header, "清空標註", self._clear_all_layers, s, tone="quiet",
+                  color=ui.MUTED).pack(side="right")
+        layer_body = tk.Frame(layers, bg=ui.PANEL, padx=gap, pady=2)
+        layer_body.pack(fill="both", expand=True)
+        self._layer_list = tk.Listbox(
+            layer_body, relief="flat", bd=0, highlightthickness=0, activestyle="none",
+            bg=ui.PANEL, fg=ui.TEXT, selectbackground=ui.SELECT, selectforeground=ui.TEXT,
+            selectborderwidth=2, exportselection=False, font=ui.font(s, 14), cursor="hand2",
         )
-        self._make_button(left_header, "改名 (F2)", self._prompt_rename, variant="subtle", padx_scale=10).pack(
-            side="right"
-        )
+        self._layer_list.pack(fill="both", expand=True)
+        ui.scrolling(self._layer_list)
+        self._layer_list.bind("<<ListboxSelect>>", self._select_layer)
+        self._layer_indices: list[int] = []
+        self._layer_rows = None
 
-        tk.Frame(left_card, bg="#232B3E", height=border_px).pack(fill="x")
-
-        # 縮圖卡片清單（取代純文字 Listbox）
-        list_frame = tk.Frame(left_card, bg="#0F131D")
+        list_frame = tk.Frame(sidebar, bg=ui.PANEL)
         list_frame.pack(fill="both", expand=True)
-
-        sb = tk.Scrollbar(list_frame, orient="vertical")
-        sb.pack(side="right", fill="y")
-
-        self._cards_canvas = tk.Canvas(
-            list_frame,
-            bg="#0F131D",
-            highlightthickness=0,
-            bd=0,
-            yscrollcommand=sb.set,
-        )
-        self._cards_canvas.pack(side="left", fill="both", expand=True)
-        sb.configure(command=self._cards_canvas.yview)
-
-        self._cards_inner = tk.Frame(self._cards_canvas, bg="#0F131D")
+        self._cards_canvas = tk.Canvas(list_frame, bg=ui.PANEL, highlightthickness=0, bd=0)
+        self._cards_canvas.pack(fill="both", expand=True)
+        ui.scrolling(self._cards_canvas)
+        self._cards_inner = tk.Frame(self._cards_canvas, bg=ui.PANEL)
         self._cards_window = self._cards_canvas.create_window(0, 0, window=self._cards_inner, anchor="nw")
         self._cards_inner.bind(
             "<Configure>",
@@ -363,122 +293,35 @@ class HistoryWindow:
         )
         self._cards_canvas.bind("<MouseWheel>", self._on_cards_wheel)
         self._cards_inner.bind("<MouseWheel>", self._on_cards_wheel)
-
         self._card_widgets: list[dict] = []
         self._thumb_cache: dict[tuple[str, float], tuple[ImageTk.PhotoImage, tuple[int, int]]] = {}
 
-        # --- 右欄：上下可拖曳分隔的「圖片標號編輯卡」與「辨識文字內容卡」 ---
-        paned = tk.PanedWindow(
-            body,
-            orient="vertical",
-            bg="#0D1017",
-            sashwidth=int(8 * s),
-            sashrelief="flat",
-            bd=0,
-            opaqueresize=True,
-        )
-        paned.pack(side="left", fill="both", expand=True)
-
-        # [右上區] 圖片與標號圖層編輯卡
-        img_card = tk.Frame(
-            paned,
-            bg="#131823",
-            highlightbackground="#232B3E",
-            highlightthickness=border_px,
-        )
-
-        img_header = tk.Frame(img_card, bg="#181E2C", padx=int(16 * s), pady=int(10 * s))
-        img_header.pack(fill="x")
-
-        img_title_group = tk.Frame(img_header, bg="#181E2C")
-        img_title_group.pack(side="left", fill="y")
-
-        # 標註工具模式切換組 [ 序號 (B) | ● 紅筆 (P) | ● 螢光筆 (H) ]
-        tool_group = tk.Frame(img_title_group, bg="#10141F", padx=int(2 * s), pady=int(2 * s))
-        tool_group.pack(side="left", padx=(0, int(12 * s)))
-
-        t_specs: list[tuple[ToolMode, str]] = [
-            ("badge", "序號 (B)"),
-            ("pen", "● 紅筆 (P)"),
-            ("highlighter", "● 螢光筆 (H)"),
-        ]
-        self._tool_btns = {}
-        for t_mode, t_label in t_specs:
-            b = tk.Button(
-                tool_group,
-                text=t_label,
-                command=lambda m=t_mode: self._set_tool_mode(m),
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
-                padx=int(10 * s),
-                pady=int(4 * s),
-                cursor="hand2",
-                font=("Microsoft JhengHei UI", 9, "bold"),
-            )
-            b.pack(side="left", padx=int(1 * s))
-            self._tool_btns[t_mode] = b
+        # 將縮放與檔案資訊移到畫布下緣，避免和標註工具、複製按鈕爭用寬度。
+        paned = tk.PanedWindow(self.win, orient="vertical", bg=ui.LINE, sashwidth=round(5 * s),
+                               sashrelief="flat", bd=0, opaqueresize=True)
+        paned.pack(fill="both", expand=True)
+        img_card = tk.Frame(paned, bg=ui.CANVAS)
+        toolbar = tk.Frame(img_card, bg=ui.SURFACE, padx=gap + 3, pady=gap)
+        toolbar.pack(fill="x")
+        self._tool_btns = ui.tools(toolbar, s, self._set_tool_mode)
         self._refresh_tool_button_styles()
-
-        self._file_var = tk.StringVar(value="")
-        file_lbl = tk.Label(
-            img_title_group,
-            textvariable=self._file_var,
-            bg="#181E2C",
-            fg="#94A3B8",
-            cursor="hand2",
-            font=("Segoe UI", 9),
-        )
-        file_lbl.pack(side="left", padx=(int(12 * s), 0))
-        file_lbl.bind("<Button-1>", lambda _e: self._prompt_rename())
-
-        self._status_var = tk.StringVar(value="")
-        self._status_lbl = tk.Label(
-            img_title_group,
-            textvariable=self._status_var,
-            bg="#181E2C",
-            fg="#34D399",
-            font=("Microsoft JhengHei UI", 9, "bold"),
-        )
-        self._status_lbl.pack(side="left", padx=(int(14 * s), 0))
-
-        # 圖片區右側動作按鈕群組（統一高度、清晰層級）
-        self._make_button(img_header, "複製圖片", self._copy_selected_image, variant="primary").pack(
-            side="right", padx=(btn_gap, 0)
-        )
-        self._make_button(img_header, "清空標號", self._clear_all_layers, variant="secondary").pack(
-            side="right", padx=(btn_gap, 0)
-        )
-        self._make_button(img_header, "復原", self._undo_layer_edit, variant="secondary").pack(
-            side="right", padx=(int(12 * s), 0)
-        )
-
-        # 整合式圖片縮放控制組 [ - | 100% / 適應 | + ]
-        zoom_group = tk.Frame(img_header, bg="#181E2C")
-        zoom_group.pack(side="right")
-
-        self._make_button(zoom_group, "－", lambda: self._step_zoom(-1), variant="subtle", padx_scale=9).pack(
-            side="left"
-        )
-        self._zoom_btn = self._make_button(
-            zoom_group, "適應", self._toggle_zoom_mode, variant="subtle", padx_scale=11
-        )
-        self._zoom_btn.pack(side="left", padx=(int(2 * s), int(2 * s)))
-        self._make_button(zoom_group, "＋", lambda: self._step_zoom(1), variant="subtle", padx_scale=9).pack(
-            side="left"
-        )
-
-        tk.Frame(img_card, bg="#232B3E", height=border_px).pack(fill="x")
-
-        self.editor_canvas = tk.Canvas(
-            img_card,
-            bg="#0A0D14",
-            highlightthickness=0,
-            bd=0,
-            cursor="tcross",
-        )
+        ui.button(toolbar, "複製圖片", self._copy_selected_image, s, glyph="copy").pack(side="right")
+        ui.button(toolbar, "復原", self._undo_layer_edit, s, glyph="undo",
+                  tone="quiet").pack(side="left", padx=gap)
+        tk.Frame(img_card, bg=ui.LINE, height=1).pack(fill="x")
+        zoom = tk.Frame(img_card, bg=ui.SURFACE, padx=gap, pady=2)
+        zoom.pack(side="bottom", fill="x")
+        ui.button(zoom, "＋", lambda: self._step_zoom(1), s, tone="quiet").pack(side="right")
+        self._zoom_btn = ui.button(zoom, "適應", self._toggle_zoom_mode, s, tone="quiet")
+        self._zoom_btn.pack(side="right")
+        ui.button(zoom, "－", lambda: self._step_zoom(-1), s, tone="quiet").pack(side="right")
+        ui.button(zoom, "改名  F2", self._prompt_rename, s, tone="quiet").pack(side="left")
+        self._dimensions = tk.StringVar()
+        tk.Label(zoom, textvariable=self._dimensions, bg=ui.SURFACE, fg=ui.MUTED,
+                 font=ui.font(s, 12)).pack(side="left", padx=gap)
+        self.editor_canvas = tk.Canvas(img_card, bg=ui.CANVAS, highlightthickness=0,
+                                       bd=0, cursor="tcross", width=1, height=1)
         self.editor_canvas.pack(fill="both", expand=True)
-
         self.editor_canvas.bind("<Configure>", lambda _e: self._redraw_editor_canvas())
         self.editor_canvas.bind("<ButtonPress-1>", self._on_canvas_left_down)
         self.editor_canvas.bind("<B1-Motion>", self._on_canvas_left_drag)
@@ -494,76 +337,62 @@ class HistoryWindow:
         self.editor_canvas.bind("<FocusIn>", lambda _e: set_ime_enabled(self.editor_canvas.winfo_id(), False))
         self.editor_canvas.bind("<FocusOut>", self._on_canvas_focus_out)
 
-        # [右下區] 辨識文字內容卡
-        txt_card = tk.Frame(
-            paned,
-            bg="#131823",
-            highlightbackground="#232B3E",
-            highlightthickness=border_px,
-        )
-
-        txt_header = tk.Frame(txt_card, bg="#181E2C", padx=int(16 * s), pady=int(10 * s))
+        txt_card = tk.Frame(paned, bg=ui.SURFACE)
+        txt_header = tk.Frame(txt_card, bg=ui.PANEL, padx=gap + 4, pady=gap)
         txt_header.pack(fill="x")
-
-        txt_title_group = tk.Frame(txt_header, bg="#181E2C")
-        txt_title_group.pack(side="left", fill="y")
-
-        tk.Label(
-            txt_title_group,
-            text="辨識文字內容",
-            bg="#181E2C",
-            fg="#E2E8F0",
-            font=("Microsoft JhengHei UI", 10, "bold"),
-        ).pack(side="left")
-
-        self._text_meta_var = tk.StringVar(value="")
-        tk.Label(
-            txt_title_group,
-            textvariable=self._text_meta_var,
-            bg="#181E2C",
-            fg="#64748B",
-            font=("Segoe UI", 9),
-        ).pack(side="left", padx=(int(12 * s), 0))
-
-        self._make_button(txt_header, "複製文字", self._copy_selected_text, variant="primary").pack(
-            side="right", padx=(btn_gap, 0)
-        )
-        self._make_button(txt_header, "儲存修改", self._save_edited_text, variant="secondary").pack(
-            side="right"
-        )
-
-        tk.Frame(txt_card, bg="#232B3E", height=border_px).pack(fill="x")
-
-        txt_wrap = tk.Frame(txt_card, bg="#0A0D14", padx=int(12 * s), pady=int(8 * s))
+        ui.symbol(txt_header, "ocr", round(16 * s)).pack(side="left")
+        tk.Label(txt_header, text="辨識文字", bg=ui.PANEL, fg=ui.TEXT,
+                 font=ui.font(s, 13, True)).pack(side="left", padx=gap)
+        ui.button(txt_header, "複製文字", self._copy_selected_text, s, glyph="copy").pack(side="right")
+        ui.button(txt_header, "儲存修改", self._save_edited_text, s, tone="quiet").pack(side="right", padx=gap)
+        self._text_meta_var = tk.StringVar()
+        tk.Label(txt_header, textvariable=self._text_meta_var, bg=ui.PANEL, fg=ui.MUTED,
+                 font=ui.font(s, 12)).pack(side="left")
+        txt_wrap = tk.Frame(txt_card, bg=ui.SURFACE)
         txt_wrap.pack(fill="both", expand=True)
-
-        tsb = tk.Scrollbar(txt_wrap, orient="vertical")
-        tsb.pack(side="right", fill="y")
-        self.text_box = tk.Text(
-            txt_wrap,
-            wrap="word",
-            bg="#0A0D14",
-            fg="#E2E8F0",
-            insertbackground="#60A5FA",
-            selectbackground="#2563EB",
-            selectforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            padx=int(6 * s),
-            pady=int(4 * s),
-            spacing1=int(3 * s),
-            spacing2=int(4 * s),
-            spacing3=int(3 * s),
-            font=("Microsoft JhengHei UI", 10),
-            yscrollcommand=tsb.set,
-        )
-        self.text_box.pack(side="left", fill="both", expand=True)
-        tsb.configure(command=self.text_box.yview)
+        self.text_box = ui.text_area(txt_wrap, s)
         self.text_box.bind("<FocusOut>", lambda _e: self._auto_save_text_quietly())
         self.text_box.bind("<KeyRelease>", lambda _e: self._update_text_meta_label(self.text_box.get("1.0", "end-1c")))
+        paned.add(img_card, minsize=round(225 * s), stretch="always")
+        paned.add(txt_card, minsize=round(105 * s), height=round(178 * s), stretch="never")
 
-        paned.add(img_card, minsize=int(260 * s), stretch="always")
-        paned.add(txt_card, minsize=int(165 * s), height=int(240 * s), stretch="never")
+    def _sync_layers(self) -> None:
+        # 清單從最上層開始，螢光筆固定墊底；滑鼠移動時不重建相同的清單。
+        items = self._session.items
+        rows = tuple((it.kind, it.text) for it in items)
+        box = self._layer_list
+        if rows != self._layer_rows:
+            self._layer_rows = rows
+            self._layer_indices = self._session.ordered_indices_for_render()[::-1]
+            self._layer_count.set(f"圖層   {len(rows)}")
+            box.delete(0, "end")
+            names = {"pen": "紅筆", "highlighter": "螢光筆", "number": "數字", "badge": "序號"}
+            colors = {"pen": "#FF9396", "highlighter": "#F9D86A"}
+            for i in self._layer_indices:
+                kind, text = rows[i]
+                box.insert("end", f"  {i + 1:02}     {names.get(kind, kind)}    {text}")
+                box.itemconfigure("end", fg=colors.get(kind, ui.TEXT))
+            if not rows:
+                box.insert("end", "  尚無標註")
+                box.itemconfigure(0, fg=ui.MUTED)
+        idx = self._selected_layer_idx
+        selected = (self._layer_indices.index(idx),) if idx in self._layer_indices else ()
+        if box.curselection() != selected:
+            box.selection_clear(0, "end")
+            if selected:
+                box.selection_set(selected[0])
+                box.see(selected[0])
+
+    def _select_layer(self, _event: tk.Event) -> None:
+        selected = self._layer_list.curselection()
+        if not selected or selected[0] >= len(self._layer_indices):
+            self._layer_list.selection_clear(0, "end")
+            return
+        # 先記住原本的圖層，再結算可能新增一層的數字輸入。
+        idx = self._layer_indices[selected[0]]
+        self._set_tool_mode("badge")
+        self._selected_layer_idx = idx
+        self._redraw_editor_canvas()
 
     def _update_text_meta_label(self, content: str) -> None:
         cleaned = (content or "").strip()
@@ -584,7 +413,7 @@ class HistoryWindow:
 
         dlg = tk.Toplevel(self.win)
         dlg.title("重新命名圖片")
-        dlg.configure(bg="#151A25")
+        dlg.configure(bg=ui.PANEL)
         dlg.transient(self.win)
         dlg.resizable(False, False)
 
@@ -596,10 +425,10 @@ class HistoryWindow:
 
         wrap = tk.Frame(
             dlg,
-            bg="#151A25",
+            bg=ui.PANEL,
             padx=int(20 * s),
             pady=int(16 * s),
-            highlightbackground="#2E3A52",
+            highlightbackground=ui.LINE,
             highlightthickness=border_px,
         )
         wrap.pack(fill="both", expand=True)
@@ -607,8 +436,8 @@ class HistoryWindow:
         tk.Label(
             wrap,
             text="重新命名圖片（同步更新 .png 與 .txt）",
-            bg="#151A25",
-            fg="#F8FAFC",
+            bg=ui.PANEL,
+            fg=ui.TEXT,
             font=("Microsoft JhengHei UI", 10, "bold"),
             anchor="w",
         ).pack(fill="x", pady=(0, int(10 * s)))
@@ -617,27 +446,27 @@ class HistoryWindow:
         entry = tk.Entry(
             wrap,
             textvariable=name_var,
-            bg="#0B0E14",
-            fg="#F8FAFC",
-            insertbackground="#60A5FA",
-            selectbackground="#2563EB",
+            bg=ui.SURFACE,
+            fg=ui.TEXT,
+            insertbackground=ui.ACCENT,
+            selectbackground=ui.PRIMARY,
             selectforeground="#FFFFFF",
             relief="flat",
-            highlightbackground="#334155",
-            highlightcolor="#3B82F6",
+            highlightbackground=ui.LINE,
+            highlightcolor=ui.ACCENT,
             highlightthickness=border_px,
             font=("Microsoft JhengHei UI", 10),
         )
         entry.pack(fill="x", ipady=int(5 * s))
 
         err_var = tk.StringVar(value="")
-        btn_row = tk.Frame(wrap, bg="#151A25")
+        btn_row = tk.Frame(wrap, bg=ui.PANEL)
         btn_row.pack(fill="x", pady=(int(12 * s), 0))
 
         tk.Label(
             btn_row,
             textvariable=err_var,
-            bg="#151A25",
+            bg=ui.PANEL,
             fg="#F87171",
             font=("Microsoft JhengHei UI", 9),
             anchor="w",
@@ -669,10 +498,10 @@ class HistoryWindow:
             dlg.destroy()
             self.editor_canvas.focus_set()
 
-        self._make_button(btn_row, "確定 (Enter)", _confirm, variant="primary").pack(
+        ui.button(btn_row, "確定 (Enter)", _confirm, s, tone="primary").pack(
             side="right", padx=(int(8 * s), 0)
         )
-        self._make_button(btn_row, "取消 (Esc)", _cancel, variant="secondary").pack(side="right")
+        ui.button(btn_row, "取消 (Esc)", _cancel, s).pack(side="right")
 
         entry.bind("<Return>", lambda _e: (_confirm(), "break")[1])
         entry.bind("<KP_Enter>", lambda _e: (_confirm(), "break")[1])
@@ -695,6 +524,8 @@ class HistoryWindow:
             self._base_img = None
             self._session.clear_all()
             self._file_var.set("尚無擷圖")
+            self._dimensions.set("")
+            self._selected_layer_idx = None
             self._update_text_meta_label("")
             self._redraw_editor_canvas()
             self.text_box.delete("1.0", "end")
@@ -751,13 +582,13 @@ class HistoryWindow:
         cached = self._thumb_cache.get(key)
         if cached is not None:
             return cached
-        box_w, box_h = int(84 * s), int(56 * s)
+        box_w, box_h = int(65 * s), int(44 * s)
         try:
             with Image.open(cap.png_path) as im:
                 orig_size = im.size
                 im = im.convert("RGB")
                 im.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
-                canvas_img = Image.new("RGB", (box_w, box_h), (11, 14, 21))
+                canvas_img = Image.new("RGB", (box_w, box_h), (21, 21, 25))
                 canvas_img.paste(im, ((box_w - im.width) // 2, (box_h - im.height) // 2))
             tk_img = ImageTk.PhotoImage(canvas_img)
         except Exception as exc:
@@ -799,16 +630,16 @@ class HistoryWindow:
             group = self._date_group_label(cap.created_at)
             if group != last_group:
                 last_group = group
-                hdr = tk.Frame(self._cards_inner, bg="#0F131D", padx=int(14 * s), pady=int(8 * s))
+                hdr = tk.Frame(self._cards_inner, bg=ui.PANEL, padx=int(14 * s), pady=int(8 * s))
                 hdr.pack(fill="x")
                 tk.Label(
                     hdr,
                     text=group,
-                    bg="#0F131D",
-                    fg="#64748B",
-                    font=("Microsoft JhengHei UI", 8, "bold"),
+                    bg=ui.PANEL,
+                    fg=ui.MUTED,
+                    font=ui.font(s, 12, True),
                 ).pack(side="left")
-                tk.Frame(hdr, bg="#1E2638", height=max(1, int(round(s)))).pack(
+                tk.Frame(hdr, bg=ui.LINE, height=max(1, int(round(s)))).pack(
                     side="left", fill="x", expand=True, padx=(int(8 * s), 0), pady=(int(2 * s), 0)
                 )
                 hdr.bind("<MouseWheel>", self._on_cards_wheel)
@@ -827,39 +658,39 @@ class HistoryWindow:
                 snippet = f"{cap.created_at.strftime('%H:%M')}  ·  {snippet}"
             layer_count = self._count_layers(cap)
 
-            card = tk.Frame(self._cards_inner, bg="#0F131D", cursor="hand2")
+            card = tk.Frame(self._cards_inner, bg=ui.PANEL, cursor="hand2")
             card.pack(fill="x", padx=int(6 * s), pady=(0, int(2 * s)))
 
-            accent = tk.Frame(card, bg="#0F131D", width=int(3 * s))
+            accent = tk.Frame(card, bg=ui.PANEL, width=int(3 * s))
             accent.pack(side="left", fill="y")
 
-            body = tk.Frame(card, bg="#0F131D", padx=int(8 * s), pady=int(7 * s))
+            body = tk.Frame(card, bg=ui.PANEL, padx=int(8 * s), pady=int(7 * s))
             body.pack(side="left", fill="both", expand=True)
 
             thumb_lbl = tk.Label(
                 body,
                 image=thumb if thumb is not None else "",
                 text="" if thumb is not None else "無預覽",
-                bg="#0B0E15",
+                bg=ui.CANVAS,
                 fg="#475569",
                 bd=0,
                 highlightthickness=max(1, int(round(s))),
-                highlightbackground="#1E2638",
+                highlightbackground=ui.LINE,
             )
             thumb_lbl.pack(side="left")
 
-            info = tk.Frame(body, bg="#0F131D", padx=int(10 * s))
+            info = tk.Frame(body, bg=ui.PANEL, padx=int(6 * s))
             info.pack(side="left", fill="both", expand=True)
 
-            title_row = tk.Frame(info, bg="#0F131D")
+            title_row = tk.Frame(info, bg=ui.PANEL)
             title_row.pack(fill="x", pady=(int(4 * s), int(2 * s)))
 
             title_lbl = tk.Label(
                 title_row,
                 text=title,
-                bg="#0F131D",
-                fg="#F1F5F9",
-                font=("Segoe UI" if not is_custom else "Microsoft JhengHei UI", 10, "bold"),
+                bg=ui.PANEL,
+                fg=ui.TEXT,
+                font=ui.font(s, 13, True),
                 anchor="w",
             )
             title_lbl.pack(side="left")
@@ -869,18 +700,18 @@ class HistoryWindow:
                 pill = tk.Label(
                     title_row,
                     text=f" {layer_count} ",
-                    bg="#B91C1C",
-                    fg="#FFFFFF",
-                    font=("Segoe UI", 8, "bold"),
+                    bg=ui.ACCENT,
+                    fg=ui.CANVAS,
+                    font=ui.font(s, 11, True),
                 )
                 pill.pack(side="right")
 
             sub_lbl = tk.Label(
                 info,
                 text=snippet,
-                bg="#0F131D",
-                fg="#7C8BA1",
-                font=("Microsoft JhengHei UI", 8),
+                bg=ui.PANEL,
+                fg=ui.MUTED,
+                font=ui.font(s, 11),
                 anchor="w",
             )
             sub_lbl.pack(fill="x")
@@ -897,11 +728,11 @@ class HistoryWindow:
         for idx, entry in enumerate(self._card_widgets):
             selected = idx == self._selected_capture_idx
             if selected:
-                bg, accent = "#1A2335", "#3B82F6"
+                bg, accent = ui.SELECT, ui.ACCENT
             elif entry["hover"]:
-                bg, accent = "#151C2B", "#151C2B"
+                bg, accent = ui.BUTTON, ui.BUTTON
             else:
-                bg, accent = "#0F131D", "#0F131D"
+                bg, accent = ui.PANEL, ui.PANEL
             entry["accent"].configure(bg=accent)
             for w in entry["bg"]:
                 w.configure(bg=bg)
@@ -964,7 +795,7 @@ class HistoryWindow:
         try:
             base_img, session = load_capture_layers(cap, default_badge_color=self.config.badge_color)
             if not session.items:
-                session.current_scale = round(self.config.default_scale * max(1.0, self.ui_scale * 0.85), 2)
+                session.current_scale = round(self.config.default_scale * max(1.0, self._dpi_scale * 0.85), 2)
             self._base_img = base_img
             self._session = session
         except Exception as exc:
@@ -993,7 +824,8 @@ class HistoryWindow:
 
     def _update_file_meta_label(self, cap: SavedCapture) -> None:
         dims = f"{self._base_img.width}×{self._base_img.height}" if self._base_img else ""
-        self._file_var.set(f"{cap.png_path.name}  (點此或按 F2 改名)   ·   {dims}   ·   {len(self._session.items)} 個圖層")
+        self._file_var.set(cap.png_path.name)
+        self._dimensions.set(f"{dims} px" if dims else "")
 
     # ---------------- 圖片放大縮小與平移控制 ----------------
     def _compute_fit_scale(self, cw: int, ch: int) -> float:
@@ -1084,6 +916,7 @@ class HistoryWindow:
         return 0.0 <= ix <= float(self._base_img.width) and 0.0 <= iy <= float(self._base_img.height)
 
     def _redraw_editor_canvas(self) -> None:
+        self._sync_layers()
         self.editor_canvas.delete("all")
         self._sprite_tks.clear()
 
@@ -1093,12 +926,12 @@ class HistoryWindow:
         if self._base_img is None:
             self._zoom_btn.configure(text="適應")
             self.editor_canvas.create_text(
-                cw // 2,
-                ch // 2,
-                text="按 PrintScreen（或右上角「擷取新圖」）開始擷圖\n完成後會自動顯示於此處編輯標號圖層與文字",
-                fill="#475569",
-                justify="center",
-                font=("Microsoft JhengHei UI", 11),
+                cw // 2, ch // 2 - 16, text="擷取第一張圖片", fill=ui.TEXT,
+                font=ui.font(self.ui_scale, 18, True),
+            )
+            self.editor_canvas.create_text(
+                cw // 2, ch // 2 + 16, text="按 PrtSc 框選畫面，開始標註與辨識文字",
+                fill=ui.MUTED, font=ui.font(self.ui_scale),
             )
             return
 
@@ -1123,7 +956,7 @@ class HistoryWindow:
             self._off_y - 1,
             self._off_x + disp_w + 1,
             self._off_y + disp_h + 1,
-            outline="#263045",
+            outline=ui.LINE,
             width=max(1, int(round(self.ui_scale))),
         )
 
@@ -1223,22 +1056,7 @@ class HistoryWindow:
         self.editor_canvas.focus_set()
 
     def _refresh_tool_button_styles(self) -> None:
-        active_styles: dict[ToolMode, tuple[str, str, str]] = {
-            "badge": ("#2563EB", "#FFFFFF", "#3B82F6"),
-            "pen": ("#DC2626", "#FFFFFF", "#EF4444"),
-            "highlighter": ("#CA8A04", "#FEF9C3", "#EAB308"),
-        }
-        inactive_fg: dict[ToolMode, str] = {
-            "badge": "#CBD5E1",
-            "pen": "#FCA5A5",
-            "highlighter": "#FDE047",
-        }
-        for m, btn in self._tool_btns.items():
-            if m == self._tool_mode:
-                bg, fg, abg = active_styles[m]
-                btn.configure(bg=bg, fg=fg, activebackground=abg, activeforeground="#FFFFFF")
-            else:
-                btn.configure(bg="#1E2536", fg=inactive_fg[m], activebackground="#2B344A", activeforeground="#FFFFFF")
+        ui.select_tool(self._tool_btns, self._tool_mode)
 
     def _invalidate_thumb_cache_for(self, png_path: Path) -> None:
         p_str = str(png_path)
@@ -1706,7 +1524,13 @@ class HistoryWindow:
 
     def _flash_status(self, msg: str, is_error: bool = False) -> None:
         self._status_lbl.configure(fg="#F87171" if is_error else "#34D399")
+        self._shortcuts.pack_forget()
         self._status_var.set(msg)
         if self._status_timer:
             self.win.after_cancel(self._status_timer)
-        self._status_timer = self.win.after(2200, lambda: self.win.winfo_exists() and self._status_var.set(""))
+        self._status_timer = self.win.after(2200, self._restore_shortcuts)
+
+    def _restore_shortcuts(self) -> None:
+        self._status_timer = None
+        self._status_var.set("")
+        self._shortcuts.pack(side="left", fill="x", expand=True, padx=round(8 * self.ui_scale))

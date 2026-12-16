@@ -265,7 +265,9 @@ def grab_virtual_screen() -> tuple[Image.Image, tuple[int, int, int, int]]:
     return img.convert("RGB"), rect
 
 
-def monitor_bounds(x: int, y: int, desktop: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+def monitor_bounds(
+    x: int, y: int, desktop: tuple[int, int, int, int], *, work_area: bool = False
+) -> tuple[int, int, int, int]:
     """回傳最接近指定實體像素的螢幕範圍，並裁到目前的虛擬桌面。"""
     class MonitorInfo(ctypes.Structure):
         _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
@@ -278,7 +280,7 @@ def monitor_bounds(x: int, y: int, desktop: tuple[int, int, int, int]) -> tuple[
     handle = user32.MonitorFromPoint(wintypes.POINT(x, y), 2)
     info = MonitorInfo(ctypes.sizeof(MonitorInfo))
     if handle and user32.GetMonitorInfoW(handle, ctypes.byref(info)):
-        rect = info.monitor
+        rect = info.work if work_area else info.monitor
         l, t = max(desktop[0], rect.left), max(desktop[1], rect.top)
         r, b = min(desktop[2], rect.right), min(desktop[3], rect.bottom)
         if r > l and b > t:
