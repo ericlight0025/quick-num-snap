@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from quick_num_snap import studio as ui
 from quick_num_snap.capture_overlay import CaptureOverlay
 from quick_num_snap.config import AppConfig
 from quick_num_snap.history_window import HistoryWindow
@@ -502,15 +503,133 @@ class TestEditorFeatures(UiTestCase):
         hw, c = self.open(), self.c
         hw._set_zoom_100()
         self.click(c, *self.at(100, 100))  # 第 1 筆：新增序號
+        x0, y0 = self.disk_xy()
         for _ in range(49):  # 第 2～50 筆：微調
             self.key(c, "Right")
-        self.assertEqual(self.disk_xy(), (149, 100))
+        self.assertEqual(self.disk_xy(), (x0 + 49, y0))
         copies = len(self.images)
-        self.click(c, *self.at(149, 100))  # 只點選、不移動
+        self.click(c, *self.at(x0 + 49, y0))  # 只點選、不移動
         self.assertEqual(len(self.images), copies)
         for _ in range(50):
             self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), [])
+
+    def test_overlay_and_editor_apply_same_edits(self) -> None:
+        """同一串操作在擷圖浮窗與編輯器（100%）必須得到相同的圖層與復原結果。"""
+        hw = self.open()
+        save_capture_pair(Image.new("RGB", (600, 300), "white"), "", self.dir, custom_stem="same")
+        hw.refresh_list(select_stem="same")
+        hw._set_zoom_100()
+        worker = WindowsOcrWorker()
+        self.addCleanup(worker.close)
+        with patch("quick_num_snap.capture_overlay.grab_virtual_screen",
+                   return_value=(Image.new("RGB", (900, 700), "white"), (0, 0, 900, 700))):
+            ov = CaptureOverlay(self.root, self.cfg, worker)
+        ov.top.update()
+        self.drag(ov.canvas, (50, 50), (650, 350))
+        ox, oy = int(round(hw._off_x)), int(round(hw._off_y))
+        hw._pan_x += ox - hw._off_x  # 讓畫布原點落在整數像素，兩邊座標才能一一對應
+        hw._pan_y += oy - hw._off_y
+        hw._redraw_editor_canvas()
+
+        results = []
+        for canvas, origin, edit in ((ov.canvas, (50, 50), ov.edit), (self.c, (hw._off_x, hw._off_y), hw._edit)):
+            def pt(x: int, y: int) -> tuple[float, float]:
+                return origin[0] + x, origin[1] + y
+            self.click(canvas, *pt(100, 100))
+            self.click(canvas, *pt(200, 100))
+            self.drag(canvas, pt(200, 100), pt(260, 160))
+            self.key(canvas, "Right")
+            self.wheel(canvas, *pt(261, 160))
+            canvas.event_generate("<Motion>", x=int(pt(400, 200)[0]), y=int(pt(400, 200)[1]))
+            self.key(canvas, "1", "2", "space")
+            self.key(canvas, "p")
+            self.drag(canvas, pt(50, 250), pt(300, 250))
+            self.key(canvas, "b")
+            self.key(canvas, "Delete")
+            self.key(canvas, "z", state=CTRL)
+            self.key(canvas, "z", state=CTRL)
+            results.append((edit.session.to_list(), edit.undo_count, edit.selected))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual([i["kind"] for i in results[0][0]], ["badge", "badge", "number"])
+        ov._cancel()
+
+    def test_editing_keeps_card_scroll_and_selection(self) -> None:
+        hw = self.open(tuple(f"第{i}張" for i in range(30)))
+        hw._on_card_click(20)
+        hw._cards_canvas.yview_moveto(0.5)
+        self.root.update()
+        cards = [e["card"] for e in hw._card_widgets]
+        view = hw._cards_canvas.yview()
+        self.click(self.c, *self.at(100, 100))
+        hw.text_box.insert("end", "補充")
+        hw._save_edited_text()
+        self.root.update()
+        self.assertEqual([e["card"] for e in hw._card_widgets], cards)  # 沒有重建卡片
+        self.assertEqual(hw._cards_canvas.yview(), view)
+        self.assertEqual(hw._selected_capture_idx, 20)
+        entry = hw._card_widgets[20]
+        self.assertEqual(entry["card"].cget("bg"), ui.SELECT)
+        self.assertEqual(entry["pill"].cget("text"), " 1 ")
+        self.assertIn("補充", entry["sub"].cget("text"))
+        self.key(self.c, "z", state=CTRL)
+        self.assertIsNone(hw._card_widgets[20]["pill"])
+
+    def test_late_ocr_for_other_capture_does_not_touch_current_edits(self) -> None:
+        hw = self.open(("", ""))
+        current = hw.captures[hw._selected_capture_idx]
+        other_idx = 1 - hw._selected_capture_idx
+        other = hw.captures[other_idx]
+        self.click(self.c, *self.at(100, 100))
+        hw.text_box.insert("1.0", "正在輸入")
+        other.txt_path.write_text("晚到的辨識結果", encoding="utf-8")  # OCR 背景執行緒寫入
+        hw.notify_ocr_updated(other.txt_path, "晚到的辨識結果")
+        self.assertEqual(hw.text_box.get("1.0", "end-1c"), "正在輸入")
+        self.assertIn("晚到的辨識結果", hw._card_widgets[other_idx]["sub"].cget("text"))
+        self.assertEqual(self.on_disk(), ["1"])
+        hw.flush_pending_edits()
+        self.assertEqual(current.txt_path.read_text(encoding="utf-8"), "正在輸入")
+
+    def test_save_failure_is_reported_and_clipboard_failure_keeps_file(self) -> None:
+        hw = self.open()
+        with patch("quick_num_snap.history_window.save_updated_capture_layers", side_effect=OSError("磁碟已滿")):
+            self.click(self.c, *self.at(100, 100))
+        self.assertIn("未能存檔", hw._status_var.get())
+        self.assertIn("磁碟已滿", hw._status_var.get())
+        self.assertEqual((self.on_disk(), self.images), ([], []))  # 存檔失敗時不更新剪貼簿
+        with patch("quick_num_snap.history_window.copy_image_to_clipboard", return_value=False):
+            self.click(self.c, *self.at(200, 100))
+        self.assertIn("剪貼簿忙碌", hw._status_var.get())
+        self.assertEqual(self.on_disk(), ["1", "2"])  # 存檔包含先前未存成功的修改
+
+    def test_switching_capture_mid_drag_saves_move_to_original_image(self) -> None:
+        hw = self.open(("甲", "乙"))
+        first = hw.captures[hw._selected_capture_idx]
+        self.click(self.c, *self.at(100, 100))
+        x, y = map(int, self.at(100, 100))
+        self.c.event_generate("<ButtonPress-1>", x=x, y=y)
+        self.c.event_generate("<B1-Motion>", x=x + 40, y=y, state=BUTTON1)
+        hw._on_card_click(1 - hw._selected_capture_idx)  # 拖曳中切換圖片
+        self.c.event_generate("<B1-Motion>", x=x + 80, y=y, state=BUTTON1)
+        self.c.event_generate("<ButtonRelease-1>", x=x + 80, y=y, state=BUTTON1)
+        self.root.update()
+        moved = load_capture_layers(first)[1].items[0]
+        self.assertAlmostEqual(moved.x, 100 + 40 / hw._disp_scale, delta=1)
+        self.assertEqual(self.on_disk(), [])  # 另一張圖不受影響
+        self.key(self.c, "z", state=CTRL)  # 新圖片沒有前一張的復原紀錄
+        self.assertEqual(len(load_capture_layers(first)[1].items), 1)
+
+    def test_edit_after_rename_writes_new_name_only(self) -> None:
+        from quick_num_snap.storage import rename_capture
+
+        hw = self.open(("文字",))
+        old = hw.captures[0]
+        hw.captures[0] = rename_capture(old, "改名後")
+        self.click(self.c, *self.at(100, 100))
+        self.assertFalse(old.png_path.exists())
+        self.assertEqual([c.stem for c in list_recent_captures(self.dir)], ["改名後"])
+        self.assertEqual(self.on_disk(), ["1"])
+        self.assertIn("改名後", hw._card_widgets[0]["title"].cget("text"))
 
     def test_typing_number_in_editor(self) -> None:
         self.open()
