@@ -393,6 +393,9 @@ class HistoryWindow:
         self._set_tool_mode("badge")
         self._selected_layer_idx = idx
         self._redraw_editor_canvas()
+        # Windows Tk 的 Listbox 在選取事件後仍會取得焦點。待該次事件處理完畢，
+        # 再將方向鍵、Delete 與 Ctrl+Z 交回畫布。
+        self.editor_canvas.after_idle(self.editor_canvas.focus_set)
 
     def _update_text_meta_label(self, content: str) -> None:
         cleaned = (content or "").strip()
