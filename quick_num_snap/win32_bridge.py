@@ -51,6 +51,10 @@ user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+user32.SetTimer.restype = ctypes.c_size_t
+user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+user32.KillTimer.restype = wintypes.BOOL
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.RegisterHotKey.restype = wintypes.BOOL
 user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -138,6 +142,7 @@ WM_OPEN_HISTORY = WM_USER + 22
 
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
+WM_TIMER = 0x0113
 WM_RBUTTONUP = 0x0205
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
@@ -172,6 +177,7 @@ ID_TRAY_CAPTURE = 1001
 ID_TRAY_HISTORY = 1002
 ID_TRAY_OPEN_DIR = 1003
 ID_TRAY_EXIT = 1004
+TIMER_TRAY_SINGLE_CLICK = 1
 
 HOTKEY_ID_PRTSC = 1
 HOTKEY_ID_CTRL_PRTSC = 2
@@ -611,7 +617,11 @@ class Win32TrayAndHotkeyHost:
         class_name = "QuickNumSnapTrayWndClass"
         window_title = "QuickNumSnap_TrayHost_v1"
 
+        # 雙擊的訊息順序是 DOWN, UP, DBLCLK, UP：單擊需等過雙擊時限才算數，雙擊後的 UP 也要忽略
+        ignore_next_up = False
+
         def _wnd_proc(hwnd: wintypes.HWND, msg: int, wparam: int, lparam: int) -> int:
+            nonlocal ignore_next_up
             if msg == WM_HOTKEY:
                 if not self.is_busy_fn():
                     self._emit("capture")
@@ -626,12 +636,21 @@ class Win32TrayAndHotkeyHost:
             if msg == WM_TRAYICON:
                 event_code = lparam & 0xFFFF
                 if event_code == WM_LBUTTONUP:
-                    if not self.is_busy_fn():
-                        self._emit("capture")
+                    if ignore_next_up:
+                        ignore_next_up = False
+                    else:
+                        user32.SetTimer(hwnd, TIMER_TRAY_SINGLE_CLICK, user32.GetDoubleClickTime(), None)
                 elif event_code == WM_LBUTTONDBLCLK:
+                    user32.KillTimer(hwnd, TIMER_TRAY_SINGLE_CLICK)
+                    ignore_next_up = True
                     self._emit("history")
                 elif event_code == WM_RBUTTONUP:
                     self._show_context_menu(hwnd)
+                return 0
+            if msg == WM_TIMER and wparam == TIMER_TRAY_SINGLE_CLICK:
+                user32.KillTimer(hwnd, TIMER_TRAY_SINGLE_CLICK)
+                if not self.is_busy_fn():
+                    self._emit("capture")
                 return 0
             if msg == WM_COMMAND:
                 cmd_id = wparam & 0xFFFF

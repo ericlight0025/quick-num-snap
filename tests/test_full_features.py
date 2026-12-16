@@ -39,7 +39,13 @@ class UiTestCase(unittest.TestCase):
         self.errors: list[BaseException] = []
         self.root.report_callback_exception = lambda _t, exc, _tb: self.errors.append(exc)
         self.addCleanup(lambda: self.assertEqual(self.errors, []))
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self._destroy_root)
+
+    def _destroy_root(self) -> None:
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass  # 測試「結束常駐」時程式已自行關閉
 
     def click(self, w: tk.Misc, x: float, y: float, button: int = 1) -> None:
         self.drag(w, (x, y), (x, y), button=button)
@@ -294,6 +300,7 @@ class TestEditorFeatures(UiTestCase):
         self.assertGreater(hw._disp_scale, s0)
         self.key(c, "0", state=CTRL)
         self.assertAlmostEqual(hw._disp_scale, s0)
+        hw._step_zoom(1)  # 先離開 100%，才驗得出 Ctrl+1 真的有作用
         self.key(c, "1", state=CTRL)
         self.assertEqual(hw._disp_scale, 1.0)
         self.key(c, "equal", state=CTRL)
@@ -372,7 +379,8 @@ class TestEditorFeatures(UiTestCase):
         from quick_num_snap.__main__ import QuickNumSnapApp
 
         save_capture_pair(Image.new("RGB", (200, 120), "white"), "原文", self.dir, custom_stem="cap")
-        app = QuickNumSnapApp(self.cfg, mode="history")
+        with patch("quick_num_snap.__main__.tk.Tk", return_value=self.root):
+            app = QuickNumSnapApp(self.cfg, mode="history")
         app._open_editor_window()
         hw = app._history_win
         hw.win.update()

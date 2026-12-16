@@ -136,9 +136,10 @@ class HistoryWindow:
         self.win.bind("<Control-KP_Add>", lambda _e: (self._step_zoom(1), "break")[1])
         self.win.bind("<Control-minus>", lambda _e: (self._step_zoom(-1), "break")[1])
         self.win.bind("<Control-KP_Subtract>", lambda _e: (self._step_zoom(-1), "break")[1])
-        self.win.bind("<Control-0>", lambda _e: (self._reset_zoom_fit(), "break")[1])
+        self.win.bind("<Control-Key-0>", lambda _e: (self._reset_zoom_fit(), "break")[1])
         self.win.bind("<Control-KP_0>", lambda _e: (self._reset_zoom_fit(), "break")[1])
-        self.win.bind("<Control-1>", lambda _e: (self._set_zoom_100(), "break")[1])
+        # 必須寫 Key-1：Tk 會把 <Control-1> 解讀成「Ctrl＋滑鼠左鍵」
+        self.win.bind("<Control-Key-1>", lambda _e: (self._set_zoom_100(), "break")[1])
         self.win.bind("<Control-KP_1>", lambda _e: (self._set_zoom_100(), "break")[1])
 
     def is_visible(self) -> bool:
