@@ -18,7 +18,7 @@ HOVER = "#474750"
 TEXT = "#F4F4F6"
 MUTED = "#ADADB9"
 ACCENT = "#B7A4FF"
-SELECT = "#463961"
+SELECT = "#43434D"  # 選取狀態用中性灰；紫色只留給主要按鈕
 PRIMARY = "#7250D8"
 INK = "#F4F0FF"
 
@@ -50,6 +50,11 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         "text": [(5, 6, 5, 4, 19, 4, 19, 6), (12, 4, 12, 20), (9, 20, 15, 20)],
         "mosaic": [],
         "crop": [(7, 2, 7, 17, 22, 17), (2, 7, 17, 7, 17, 22)],
+        "pin": [(9, 3, 15, 3), (10, 3, 10, 10, 6, 14, 18, 14, 14, 10, 14, 3), (12, 14, 12, 21)],
+        "more": [],
+        "help": [(8, 9, 9, 6, 12, 5, 15, 6, 16, 9, 15, 11, 12, 13, 12, 15)],
+        "chevron_up": [(6, 15, 12, 9, 18, 15)],
+        "chevron_down": [(6, 9, 12, 15, 18, 9)],
     }
     im = Image.new("RGBA", (120, 120))
     draw = ImageDraw.Draw(im)
@@ -63,6 +68,11 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
                 if (i + j) % 2 == 0:
                     draw.rectangle((15 + i * 30, 15 + j * 30, 45 + i * 30, 45 + j * 30), fill=color)
         draw.rectangle((15, 15, 105, 105), outline=color, width=8)
+    if name == "more":
+        for x in (25, 60, 95):
+            draw.ellipse((x - 9, 51, x + 9, 69), fill=color)
+    if name == "help":
+        draw.ellipse((53, 92, 67, 106), fill=color)
     if name == "grip":
         for x in (45, 75):
             for y in (23, 60, 97):
@@ -72,7 +82,7 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
     return ImageTk.PhotoImage(im.resize((size, size), Image.Resampling.LANCZOS), master=parent)
 
 
-def symbol(parent: tk.Misc, name: str, size: int, color: str = ACCENT) -> tk.Label:
+def symbol(parent: tk.Misc, name: str, size: int, color: str = MUTED) -> tk.Label:
     art = icon(parent, name, size, color)
     label = tk.Label(parent, image=art, bd=0, bg=parent["bg"])
     label.art = art
@@ -94,43 +104,92 @@ def button(parent: tk.Misc, text: str, action: Callable, scale: float, *,
     return btn
 
 
-# 編輯視窗才有的進階工具：圖示＋快捷鍵，維持單列工具列寬度。名稱用於狀態列提示。
-EXTRA_TOOLS: tuple[tuple[ToolMode, str, str], ...] = (
-    ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"), ("arrow", "A", "箭頭"),
-    ("text", "T", "文字"), ("mosaic", "X", "馬賽克"), ("crop", "C", "裁切"),
+class Tooltip:
+    """滑鼠停留時顯示名稱與快捷鍵，讓工具列只放圖示。"""
+
+    DELAY_MS = 350
+
+    def __init__(self, widget: tk.Widget, text: str) -> None:
+        self.widget, self.text = widget, text
+        self._timer: str | None = None
+        self._tip: tk.Toplevel | None = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self.hide, add="+")
+        widget.bind("<ButtonPress>", self.hide, add="+")
+
+    def _schedule(self, _event: tk.Event | None = None) -> None:
+        self.hide()
+        self._timer = self.widget.after(self.DELAY_MS, self.show)
+
+    def show(self) -> None:
+        self._timer = None
+        if self._tip is not None or not self.widget.winfo_exists():
+            return
+        tip = self._tip = tk.Toplevel(self.widget)
+        tip.overrideredirect(True)
+        tip.attributes("-topmost", True)
+        tk.Label(tip, text=self.text, bg="#0E0E11", fg=TEXT, padx=8, pady=4,
+                 font=("Microsoft JhengHei UI", 10)).pack()
+        tip.update_idletasks()
+        x = self.widget.winfo_rootx() + (self.widget.winfo_width() - tip.winfo_reqwidth()) // 2
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        tip.geometry(f"+{max(0, x)}+{y}")
+
+    def hide(self, _event: tk.Event | None = None) -> None:
+        if self._timer:
+            self.widget.after_cancel(self._timer)
+            self._timer = None
+        if self._tip is not None:
+            self._tip.destroy()
+            self._tip = None
+
+
+def tooltip(widget: tk.Widget, text: str) -> tk.Widget:
+    widget.tip = text  # 測試與輔助說明可讀取按鈕用途
+    widget.tooltip = Tooltip(widget, text)
+    return widget
+
+
+def icon_button(parent: tk.Misc, glyph: str, action: Callable, scale: float, tip: str, *,
+                color: str = TEXT, tone: str = "quiet") -> tk.Button:
+    """只有圖示的按鈕，名稱與快捷鍵放在滑鼠提示。"""
+    btn = button(parent, "", action, scale, glyph=glyph, tone=tone, color=color)
+    art = icon(parent, glyph, round(18 * scale), color)
+    btn.configure(text="", image=art, padx=round(8 * scale), pady=round(7 * scale))
+    btn.art = art
+    return tooltip(btn, tip)
+
+
+# 標註工具：圖示、名稱、快捷鍵與圖示顏色。擷圖浮窗只用前三個，其餘是編輯視窗的進階工具。
+BASIC_TOOLS: tuple[tuple[ToolMode, str, str, str], ...] = (
+    ("badge", "序號", "B", INK), ("pen", "紅筆", "P", "#FF9396"), ("highlighter", "螢光筆", "H", "#F9D86A"),
+)
+EXTRA_TOOLS: tuple[tuple[ToolMode, str, str, str], ...] = (
+    ("rect", "矩形框", "U", "#FF9396"), ("ellipse", "圓形框", "O", "#FF9396"), ("arrow", "箭頭", "A", "#FF9396"),
+    ("text", "文字", "T", TEXT), ("mosaic", "馬賽克", "X", TEXT), ("crop", "裁切", "C", TEXT),
 )
 
 
-def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
-    group = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
+def tools(parent: tk.Misc, scale: float, choose: Callable, *, extra: bool = False) -> dict[ToolMode, tk.Button]:
+    """同一排的圖示工具列。extra=True 時在基本工具後面接上編輯視窗才有的進階工具。"""
+    group = tk.Frame(parent, bg=parent["bg"])
     group.pack(side="left")
     buttons = {}
-    for mode, label, color in (("badge", "序號  B", INK), ("pen", "紅筆  P", "#FF9396"),
-                               ("highlighter", "螢光筆  H", "#F9D86A")):
-        btn = button(group, label, lambda m=mode: choose(m), scale, glyph=mode, color=color)
-        btn.pack(side="left", padx=1)
-        buttons[mode] = btn
-    return buttons
-
-
-def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
-    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切），不佔上方工具列寬度。"""
-    rail = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
-    rail.pack(side="left", fill="y")
-    buttons = {}
-    for mode, key, _name in EXTRA_TOOLS:
-        btn = button(rail, key, lambda m=mode: choose(m), scale, glyph=mode,
-                     color="#FF9396" if mode in ("rect", "ellipse", "arrow") else TEXT)
-        btn.configure(padx=round(6 * scale), pady=round(3 * scale), anchor="w")
-        btn.pack(side="top", fill="x")
+    entries = BASIC_TOOLS + (EXTRA_TOOLS if extra else ())
+    for i, (mode, name, key, color) in enumerate(entries):
+        if extra and i == len(BASIC_TOOLS):
+            tk.Frame(group, bg=parent["bg"], width=round(10 * scale)).pack(side="left")
+        btn = icon_button(group, mode, lambda m=mode: choose(m), scale, f"{name}  {key}", color=color)
+        btn.pack(side="left", padx=round(2 * scale))
         buttons[mode] = btn
     return buttons
 
 
 def select_tool(buttons: dict[ToolMode, tk.Button], mode: ToolMode) -> None:
     for key, btn in buttons.items():
-        btn.configure(bg=SELECT if key == mode else CANVAS,
-                      activebackground="#5B4980" if key == mode else BUTTON)
+        idle = btn.master["bg"]
+        btn.configure(bg=SELECT if key == mode else idle,
+                      activebackground=HOVER if key == mode else BUTTON)
 
 
 def scrolling(widget: tk.Widget) -> None:

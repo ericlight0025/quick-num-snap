@@ -371,7 +371,9 @@ class CaptureOverlay:
         )
         left, top, right, bottom = left - self.vx, top - self.vy, right - self.vx, bottom - self.vy
         panel_w = min(right - left - margin * 2, max(min_w, min(max_w, region_w)))
-        panel_h = min(bottom - top - margin * 2, int(305 * s), max(int(248 * s), (bottom - top) // 4))
+        panel_h = full_h = min(bottom - top - margin * 2, int(305 * s), max(int(248 * s), (bottom - top) // 4))
+        if not self.config.ocr_enabled:
+            panel_h = min(panel_h, int(132 * s))  # 沒有辨識結果時只留幾行給手動備註，浮窗更小
         px = max(left + margin, min(x1, right - panel_w - margin))
         gap = int(14 * s)
         if top + margin <= y2 + gap <= bottom - margin - panel_h:
@@ -382,36 +384,33 @@ class CaptureOverlay:
             py = bottom - panel_h - margin
 
         # 工具與 OCR 分列，避免辨識訊息或長檔名把動作按鈕推到畫面外。
-        s = min(s, panel_w / 710, panel_h / 190)
+        s = min(s, panel_w / 710, full_h / 190)
         gap = round(8 * s)
-        panel = tk.Frame(self.canvas, bg=ui.PANEL, highlightbackground=ui.LINE,
-                         highlightthickness=max(1, round(s)))
+        # 極簡浮窗：一列小圖示工具，辨識狀態跟在工具後面，不另開說明列。
+        panel = tk.Frame(self.canvas, bg=ui.PANEL)
         self._panel_frame = panel
-        top_bar = tk.Frame(panel, bg=ui.PANEL, padx=gap, pady=gap)
+        top_bar = tk.Frame(panel, bg=ui.PANEL, padx=gap, pady=round(6 * s))
         top_bar.pack(fill="x")
         grip = ui.symbol(top_bar, "grip", round(16 * s), ui.MUTED)
         grip.pack(side="left", padx=(0, gap))
+        ui.tooltip(grip, "拖曳移動工具列")
         self._tool_btns = ui.tools(top_bar, s, self._set_tool_mode)
         self._refresh_tool_button_styles()
-        ui.button(top_bar, "完成暫存   Enter", self._finish_and_save, s,
-                  glyph="check", tone="primary").pack(side="right")
-        ui.button(top_bar, "取消   Esc", self._cancel, s, tone="quiet").pack(side="right", padx=gap)
-        ui.button(top_bar, "復原", self._undo_action, s, glyph="undo",
-                  tone="quiet").pack(side="left", padx=gap)
-
-        tk.Frame(panel, bg=ui.LINE, height=1).pack(fill="x")
-        info = tk.Frame(panel, bg=ui.SURFACE, padx=gap + 3, pady=round(5 * s))
-        info.pack(fill="x")
-        self._btn_copy_text = ui.button(info, "複製文字", self._copy_ocr_box_text, s, glyph="copy")
+        ui.icon_button(top_bar, "undo", self._undo_action, s, "復原  Ctrl+Z").pack(side="left", padx=(gap, 0))
+        ui.tooltip(ui.button(top_bar, "完成", self._finish_and_save, s, glyph="check", tone="primary"),
+                   "完成暫存  Enter").pack(side="right")
+        ui.tooltip(ui.button(top_bar, "取消", self._cancel, s, tone="quiet", color=ui.MUTED),
+                   "取消  Esc").pack(side="right", padx=gap)
+        self._btn_copy_text = ui.icon_button(top_bar, "copy", self._copy_ocr_box_text, s, "複製文字")
         self._btn_copy_text.pack(side="right")
-        ui.symbol(info, "ocr", round(16 * s)).pack(side="left")
-        self._status_lbl = tk.Label(info, textvariable=self._status_var, bg=ui.SURFACE,
-                                    fg=ui.ACCENT, font=ui.font(s, 13, True), anchor="w")
-        self._status_lbl.pack(side="left", padx=gap)
-        hint = tk.Label(info, textvariable=self._hint_var, bg=ui.SURFACE, fg=ui.MUTED,
+        self._status_lbl = tk.Label(top_bar, textvariable=self._status_var, bg=ui.PANEL,
+                                    fg=ui.MUTED, font=ui.font(s, 12), anchor="w")
+        self._status_lbl.pack(side="left", padx=(gap * 2, 0))
+        # 只在輸入數字或已預先命名時顯示，平時不放操作教學。
+        hint = tk.Label(top_bar, textvariable=self._hint_var, bg=ui.PANEL, fg=ui.MUTED,
                         font=ui.font(s, 12), anchor="w")
         hint.pack(side="left", fill="x", expand=True, padx=gap)
-        for w in (top_bar, grip, info, self._status_lbl, hint):
+        for w in (top_bar, grip, self._status_lbl, hint):
             w.configure(cursor="fleur")
             w.bind("<ButtonPress-1>", self._start_panel_drag)
             w.bind("<B1-Motion>", self._do_panel_drag)
@@ -485,7 +484,7 @@ class CaptureOverlay:
         self._on_text_widget_edited(None)
         self._ui_applied_ocr = True
         if self._status_lbl is not None:
-            self._status_lbl.configure(fg=ui.ACCENT)
+            self._status_lbl.configure(fg=ui.MUTED)
         if outcome.ok:
             if outcome.text:
                 self._status_var.set(f"辨識文字（{outcome.line_count} 行）")
@@ -522,17 +521,20 @@ class CaptureOverlay:
         widget_txt = self._read_widget_text_if_applied()
         txt = widget_txt if widget_txt is not None else self._ocr_coord.ocr_text.strip()
         ok = copy_text_to_clipboard(txt)
-        orig = " 複製文字"
+        btn = self._btn_copy_text
+        before = self._status_var.get()
         if ok:
-            self._btn_copy_text.configure(text=" 已複製", bg="#177457", fg="#FFFFFF")
+            btn.configure(bg="#177457")
+            self._status_var.set("已複製文字")
         else:
             logger.warning("複製 OCR 文字至剪貼簿失敗")
-            self._btn_copy_text.configure(text=" 複製失敗", bg="#B91C1C", fg="#FFFFFF")
+            btn.configure(bg="#B91C1C")
+            self._status_var.set("複製文字失敗")
         if self._copy_reset:
             self.top.after_cancel(self._copy_reset)
         self._copy_reset = self.top.after(
             1200,
-            lambda: (not self._closed) and self._btn_copy_text.configure(text=orig, bg=ui.BUTTON, fg=ui.TEXT),
+            lambda: (not self._closed) and (btn.configure(bg=ui.PANEL), self._status_var.set(before)),
         )
         self.canvas.focus_set()
 
@@ -647,16 +649,13 @@ class CaptureOverlay:
         self.canvas.focus_set()
 
     def _update_hint_bar(self) -> None:
-        nxt = self.session.next_badge_number()
-        name_part = f"檔名：{self._custom_name}" if self._custom_name else "F2 命名"
+        # 操作說明放在工具提示裡；這裡只顯示當下狀態（輸入中的數字、預先命名的檔名）。
         if self.edit.typing is not None:
             self._hint_var.set(f"輸入中「{self.edit.typing.text}」 · 移開滑鼠定案")
-        elif self.edit.tool == "pen":
-            self._hint_var.set(f"拖曳畫紅線（按住 Shift 畫直線） · 滾輪粗細 · {name_part}")
-        elif self.edit.tool == "highlighter":
-            self._hint_var.set(f"拖曳畫螢光筆（按住 Shift 畫水平直線） · 滾輪粗細 · {name_part}")
+        elif self._custom_name:
+            self._hint_var.set(f"檔名：{self._custom_name}")
         else:
-            self._hint_var.set(f"左鍵標 [{nxt}] · 敲數字鍵輸入 · 按住拖曳 · {name_part}")
+            self._hint_var.set("")
 
     def _prompt_custom_name(self) -> None:
         """擷圖當下按 F2 預先命名，按 Enter 暫存時直接使用此檔名。"""

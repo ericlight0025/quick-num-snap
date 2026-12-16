@@ -52,7 +52,7 @@ class UiTestCase(unittest.TestCase):
             pending.extend(w.winfo_children())
             if isinstance(w, tk.Button):
                 for label in expected:
-                    if label in w.cget("text"):
+                    if label in w.cget("text") + getattr(w, "tip", ""):
                         found.add(label)
                         self.assertTrue(w.winfo_ismapped(), label)
                         self.assertGreaterEqual(w.winfo_width(), w.winfo_reqwidth(), label)
@@ -396,8 +396,10 @@ class TestEditorFeatures(UiTestCase):
         self.assertLessEqual(hw.win.winfo_rooty() + hw.win.winfo_height(), 720)
         hw.win.geometry("%dx%d" % hw.win.minsize())
         hw.win.update()
-        self.assert_buttons_fit(hw.win, ["擷取新圖", "暫存匣", "結束常駐", "復原", "清空標註",
-                                         "複製圖片", "複製文字", "儲存修改", "改名", "螢光筆"])
+        hw._toggle_text_panel(True)  # 辨識文字預設收起，展開後按鈕也要放得下
+        hw.win.update()
+        self.assert_buttons_fit(hw.win, ["擷取新圖", "更多", "復原", "清空標註",
+                                         "複製圖片", "複製文字", "儲存修改", "辨識文字", "螢光筆", "裁切"])
         self.assertGreater(hw.editor_canvas.winfo_height(), 100)
         self.assertGreater(hw.text_box.winfo_height(), 30)
 
@@ -739,6 +741,7 @@ class TestEditorFeatures(UiTestCase):
 
     def test_space_pan_does_not_stick_after_losing_focus(self) -> None:
         hw, c = self.open(), self.c
+        hw._toggle_text_panel(True)
         c.focus_force()
         hw.win.update()
         c.event_generate("<KeyPress-space>")
@@ -769,6 +772,7 @@ class TestEditorFeatures(UiTestCase):
     def test_ime_is_off_on_canvas_and_on_in_text_box(self) -> None:
         """注音輸入法開著時 1 會變成 ㄅ、P 會變成 ㄣ；畫布上必須關閉輸入法，文字框則要能打中文。"""
         hw = self.open()
+        hw._toggle_text_panel(True)
         with patch("quick_num_snap.history_window.set_ime_enabled") as ime:
             hw.text_box.focus_force()
             hw.win.update()
@@ -830,7 +834,7 @@ class TestEditorFeatures(UiTestCase):
             self.assertAlmostEqual(hw._session.items[0].x, 120, delta=2)
 
 
-    def test_tool_rail_fits_at_minimum_size(self) -> None:
+    def test_tool_row_fits_at_minimum_size(self) -> None:
         for dpi in (1.0, 1.5):
             with self.subTest(dpi=dpi), \
                     patch("quick_num_snap.history_window.monitor_bounds", return_value=(0, 0, 1024, 720)), \
@@ -838,11 +842,19 @@ class TestEditorFeatures(UiTestCase):
                 hw = HistoryWindow(self.root, self.cfg)
                 hw.win.geometry("%dx%d" % hw.win.minsize())
                 hw.win.update()
-                bottom = hw.editor_canvas.winfo_rooty() + hw.editor_canvas.winfo_height()
-                for mode in ("rect", "ellipse", "arrow", "text", "mosaic", "crop"):
+                # 所有工具在畫布上方同一排，最小視窗也放得下
+                right = hw.win.winfo_rootx() + hw.win.winfo_width()
+                top = hw.editor_canvas.winfo_rooty()
+                rows = set()
+                for mode in ("badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop"):
                     btn = hw._tool_btns[mode]
                     self.assertTrue(btn.winfo_ismapped(), mode)
-                    self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom + 2, mode)
+                    self.assertEqual(btn.cget("text"), "", mode)  # 只放圖示
+                    self.assertLessEqual(btn.winfo_rootx() + btn.winfo_width(), right, mode)
+                    self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), top, mode)
+                    rows.add(btn.winfo_rooty())
+                self.assertEqual(len(rows), 1)
+                self.assertIn("C", hw._tool_btns["crop"].tip)
                 btn = hw._tool_btns["rect"]
                 btn.invoke()
                 self.assertEqual(hw._edit.tool, "rect")

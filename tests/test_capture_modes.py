@@ -351,14 +351,46 @@ class TestEditorPinAndCaptureMenu(UiTestCase):
         hw.config.capture_delay_sec = 7
         self.assertIn("capture_delay:7", [cmd for _label, cmd in hw._capture_menu_items()])
 
+    def test_minimal_layout_menu_help_and_text_panel(self) -> None:
+        hw = self.open()
+        hw.on_quit_app = lambda: None
+        posted = []
+        with patch("tkinter.Menu.tk_popup", lambda menu, *_a: posted.append(
+                [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+                 if menu.type(i) == "command"])):
+            hw._show_capture_menu()
+        labels = posted[0]
+        for want in ("開啟暫存匣", "擷取目前視窗", "快捷鍵設定…", "結束常駐"):
+            self.assertIn(want, labels)
+        # 辨識文字預設收起，可展開再收起，文字內容保留
+        self.assertFalse(hw.text_box.winfo_ismapped())
+        hw._toggle_text_panel()
+        hw.win.update()
+        self.assertTrue(hw.text_box.winfo_ismapped())
+        self.assertIn("▾", hw._ocr_toggle.cget("text"))
+        hw._toggle_text_panel()
+        hw.win.update()
+        self.assertFalse(hw.text_box.winfo_ismapped())
+        # ? 叫出快捷鍵說明，再按一次關閉
+        hw.editor_canvas.focus_force()
+        hw.editor_canvas.event_generate("<KeyPress>", keysym="question")
+        hw.win.update()
+        self.assertTrue(hw._help_popup is not None and hw._help_popup.winfo_exists())
+        self.assertIn("U    矩形框", hw._shortcut_help_text())
+        hw.editor_canvas.event_generate("<KeyPress>", keysym="question")
+        hw.win.update()
+        self.assertIsNone(hw._help_popup)
+
     def test_new_buttons_fit_at_minimum_size(self) -> None:
         with patch("quick_num_snap.history_window.get_system_dpi_scale", return_value=1.5):
             hw = self.open()
         hw.win.geometry("%dx%d" % hw.win.minsize())
         hw._file_var.set("超長檔名" * 40)
         hw.win.update()
-        self.assert_buttons_fit(hw.win, ["擷取新圖", "更多擷取", "暫存匣", "結束常駐", "復原", "清空標註",
-                                         "釘選", "複製圖片", "複製文字", "儲存修改", "改名", "螢光筆"])
+        hw._toggle_text_panel(True)
+        hw.win.update()
+        self.assert_buttons_fit(hw.win, ["擷取新圖", "更多", "復原", "清空標註",
+                                         "釘選", "複製圖片", "複製文字", "儲存修改", "辨識文字", "螢光筆", "裁切"])
 
     def test_standalone_editor_pins_by_itself(self) -> None:
         save_capture_pair(Image.new("RGB", (60, 40), "white"), "", self.dir, custom_stem="solo")

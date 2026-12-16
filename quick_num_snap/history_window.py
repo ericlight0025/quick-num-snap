@@ -214,47 +214,44 @@ class HistoryWindow:
         s = self.ui_scale
         gap = round(8 * s)
 
-        # 操作鈕先配置，長檔名只使用剩餘空間。
+        # 極簡標題列：只留「擷取新圖」一個主要按鈕，其他操作收進「⋯」選單。
         header = tk.Frame(self.win, bg=ui.PANEL, padx=gap * 2, pady=gap + 2)
         header.pack(fill="x")
-        ui.symbol(header, "capture", round(25 * s)).pack(side="left")
+        ui.symbol(header, "capture", round(22 * s), ui.TEXT).pack(side="left")
         tk.Label(header, text="Quick Num Snap", bg=ui.PANEL, fg=ui.TEXT,
-                 font=("Segoe UI", -round(16 * s), "bold")).pack(side="left", padx=gap)
+                 font=("Segoe UI", -round(15 * s), "bold")).pack(side="left", padx=gap)
         if self.on_trigger_capture:
-            ui.button(header, "擷取新圖   PrtSc", self._capture_now, s, glyph="capture",
-                      tone="primary").pack(side="right", padx=(gap, 0))
+            ui.tooltip(ui.button(header, "擷取新圖", self._capture_now, s, glyph="capture", tone="primary"),
+                       "擷取新圖  PrtSc").pack(side="right", padx=(gap, 0))
+        self._more_btn = ui.icon_button(header, "more", self._show_capture_menu, s, "更多：暫存匣、擷取方式、快捷鍵設定")
+        self._more_btn.pack(side="right")
         if self.on_command:
-            self._capture_menu_btn = ui.button(header, "更多擷取 ▾", self._show_capture_menu, s, tone="quiet")
-            self._capture_menu_btn.pack(side="right", padx=(gap, 0))
-        ui.button(header, "暫存匣", self._open_folder, s, glyph="folder", tone="quiet").pack(side="right")
+            self._capture_menu_btn = self._more_btn
         self._file_var = tk.StringVar()
         file_label = tk.Label(header, textvariable=self._file_var, bg=ui.PANEL, fg=ui.MUTED,
                               font=ui.font(s, 12), anchor="w", cursor="hand2")
         file_label.pack(side="left", fill="x", expand=True, padx=gap)
         file_label.bind("<Button-1>", lambda _e: self._prompt_rename())
-        tk.Frame(self.win, bg=ui.LINE, height=1).pack(fill="x")
+        ui.tooltip(file_label, "點一下改名  F2")
 
-        footer = tk.Frame(self.win, bg=ui.SURFACE, padx=gap, pady=2)
+        # 底部只顯示操作結果；快捷鍵清單按 ? 才出現。
+        footer = tk.Frame(self.win, bg=ui.SURFACE, padx=gap * 2, pady=round(3 * s))
         footer.pack(side="bottom", fill="x")
-        if self.on_quit_app:
-            ui.button(footer, "結束常駐", self.on_quit_app, s, tone="quiet",
-                      color=ui.MUTED).pack(side="right")
         tk.Label(footer, text=f"v{__version__}", bg=ui.SURFACE, fg=ui.MUTED,
-                 font=ui.font(s, 11)).pack(side="right", padx=gap)
+                 font=ui.font(s, 11)).pack(side="right")
+        self._help_btn = ui.icon_button(footer, "help", self._toggle_shortcut_help, s, "快捷鍵說明  ?", color=ui.MUTED)
+        self._help_btn.configure(pady=round(2 * s))
+        self._help_btn.pack(side="right", padx=gap)
+        self._help_popup: tk.Toplevel | None = None
         self._status_var = tk.StringVar()
         self._status_lbl = tk.Label(footer, textvariable=self._status_var, bg=ui.SURFACE,
                                     font=ui.font(s, 12), anchor="w")
-        self._status_lbl.pack(side="left")
-        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   U 框 O 圓 A 箭頭 T 文字 X 馬賽克 C 裁切   ·   滾輪縮放   ·   Ctrl+Z 復原",
-                 bg=ui.SURFACE, fg=ui.MUTED, anchor="w", font=ui.font(s, 11))
-        self._shortcuts.pack(side="left", fill="x", expand=True, padx=gap)
-        tk.Frame(self.win, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
+        self._status_lbl.pack(side="left", fill="x", expand=True)
 
         # 左側依序顯示暫存縮圖及目前圖片的圖層，兩份清單獨立捲動。
         sidebar = tk.Frame(self.win, bg=ui.PANEL, width=round(240 * s))
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
-        tk.Frame(self.win, bg=ui.LINE, width=1).pack(side="left", fill="y")
         left_header = tk.Frame(sidebar, bg=ui.PANEL, padx=gap + 3, pady=gap)
         left_header.pack(fill="x")
         tk.Label(left_header, text="暫存紀錄", bg=ui.PANEL, fg=ui.TEXT,
@@ -262,19 +259,15 @@ class HistoryWindow:
         self._count_var = tk.StringVar()
         tk.Label(left_header, textvariable=self._count_var, bg=ui.PANEL, fg=ui.MUTED,
                  font=ui.font(s, 12)).pack(side="left", padx=3)
-        ui.button(left_header, "重新整理", self.refresh_list, s, tone="quiet",
-                  color=ui.MUTED).pack(side="right")
 
         layers = tk.Frame(sidebar, bg=ui.PANEL, height=round(194 * s))
         layers.pack(side="bottom", fill="x")
         layers.pack_propagate(False)
-        tk.Frame(layers, bg=ui.LINE, height=1).pack(fill="x")
         layer_header = tk.Frame(layers, bg=ui.PANEL, padx=gap + 3, pady=gap)
         layer_header.pack(fill="x")
-        ui.symbol(layer_header, "layers", round(17 * s)).pack(side="left")
         self._layer_count = tk.StringVar()
         tk.Label(layer_header, textvariable=self._layer_count, bg=ui.PANEL, fg=ui.TEXT,
-                 font=ui.font(s, 13, True)).pack(side="left", padx=gap)
+                 font=ui.font(s, 13, True)).pack(side="left")
         ui.button(layer_header, "清空標註", self._clear_all_layers, s, tone="quiet",
                   color=ui.MUTED).pack(side="right")
         layer_body = tk.Frame(layers, bg=ui.PANEL, padx=gap, pady=2)
@@ -311,33 +304,32 @@ class HistoryWindow:
         self._thumb_cache: dict[tuple[str, float], tuple[ImageTk.PhotoImage, tuple[int, int]]] = {}
         self._layer_count_cache: dict[str, tuple[int, int]] = {}
 
-        # 將縮放與檔案資訊移到畫布下緣，避免和標註工具、複製按鈕爭用寬度。
-        paned = tk.PanedWindow(self.win, orient="vertical", bg=ui.LINE, sashwidth=round(5 * s),
+        # 所有標註工具合成一排圖示，名稱與快捷鍵放在滑鼠提示；分區靠底色深淺，不畫分隔線。
+        paned = tk.PanedWindow(self.win, orient="vertical", bg=ui.CANVAS, sashwidth=round(5 * s),
                                sashrelief="flat", bd=0, opaqueresize=True)
         paned.pack(fill="both", expand=True)
+        self._paned = paned
         img_card = tk.Frame(paned, bg=ui.CANVAS)
-        toolbar = tk.Frame(img_card, bg=ui.SURFACE, padx=gap + 3, pady=gap)
+        toolbar = tk.Frame(img_card, bg=ui.SURFACE, padx=gap + 3, pady=round(5 * s))
         toolbar.pack(fill="x")
-        self._tool_btns = ui.tools(toolbar, s, self._set_tool_mode)
+        self._tool_btns = ui.tools(toolbar, s, self._set_tool_mode, extra=True)
         self._refresh_tool_button_styles()
-        ui.button(toolbar, "複製圖片", self._copy_selected_image, s, glyph="copy").pack(side="right")
-        ui.button(toolbar, "釘選", self._pin_selected_image, s, tone="quiet").pack(side="right", padx=gap)
-        ui.button(toolbar, "復原", self._undo_layer_edit, s, glyph="undo",
-                  tone="quiet").pack(side="left", padx=gap)
-        tk.Frame(img_card, bg=ui.LINE, height=1).pack(fill="x")
-        zoom = tk.Frame(img_card, bg=ui.SURFACE, padx=gap, pady=2)
+        tk.Frame(toolbar, bg=ui.SURFACE, width=round(10 * s)).pack(side="left")
+        ui.icon_button(toolbar, "undo", self._undo_layer_edit, s, "復原  Ctrl+Z").pack(side="left")
+        ui.tooltip(ui.button(toolbar, "複製圖片", self._copy_selected_image, s, glyph="copy"),
+                   "複製圖片  Ctrl+C").pack(side="right")
+        ui.icon_button(toolbar, "pin", self._pin_selected_image, s, "釘選到桌面  Ctrl+T").pack(side="right", padx=gap)
+        zoom = tk.Frame(img_card, bg=ui.CANVAS, padx=gap + 3, pady=2)
         zoom.pack(side="bottom", fill="x")
-        ui.button(zoom, "＋", lambda: self._step_zoom(1), s, tone="quiet").pack(side="right")
-        self._zoom_btn = ui.button(zoom, "適應", self._toggle_zoom_mode, s, tone="quiet")
+        ui.button(zoom, "＋", lambda: self._step_zoom(1), s, tone="quiet", color=ui.MUTED).pack(side="right")
+        self._zoom_btn = ui.button(zoom, "適應", self._toggle_zoom_mode, s, tone="quiet", color=ui.MUTED)
         self._zoom_btn.pack(side="right")
-        ui.button(zoom, "－", lambda: self._step_zoom(-1), s, tone="quiet").pack(side="right")
-        ui.button(zoom, "改名  F2", self._prompt_rename, s, tone="quiet").pack(side="left")
+        ui.button(zoom, "－", lambda: self._step_zoom(-1), s, tone="quiet", color=ui.MUTED).pack(side="right")
+        self._ocr_toggle = ui.button(zoom, "辨識文字", self._toggle_text_panel, s, tone="quiet", color=ui.MUTED)
+        self._ocr_toggle.pack(side="right", padx=gap)
         self._dimensions = tk.StringVar()
-        tk.Label(zoom, textvariable=self._dimensions, bg=ui.SURFACE, fg=ui.MUTED,
-                 font=ui.font(s, 12)).pack(side="left", padx=gap)
-        self._tool_btns.update(ui.tool_rail(img_card, s, self._set_tool_mode))
-        self._refresh_tool_button_styles()
-        tk.Frame(img_card, bg=ui.LINE, width=1).pack(side="left", fill="y")
+        tk.Label(zoom, textvariable=self._dimensions, bg=ui.CANVAS, fg=ui.MUTED,
+                 font=ui.font(s, 12)).pack(side="left")
         self.editor_canvas = tk.Canvas(img_card, bg=ui.CANVAS, highlightthickness=0,
                                        bd=0, cursor="tcross", width=1, height=1)
         self.editor_canvas.pack(fill="both", expand=True)
@@ -357,24 +349,78 @@ class HistoryWindow:
         self.editor_canvas.bind("<FocusIn>", lambda _e: set_ime_enabled(self.editor_canvas.winfo_id(), False))
         self.editor_canvas.bind("<FocusOut>", self._on_canvas_focus_out)
 
-        txt_card = tk.Frame(paned, bg=ui.SURFACE)
-        txt_header = tk.Frame(txt_card, bg=ui.PANEL, padx=gap + 4, pady=gap)
+        # 辨識文字平常收起來，讓圖片有更多空間；按下方「辨識文字」展開。
+        txt_card = self._txt_card = tk.Frame(paned, bg=ui.SURFACE)
+        txt_header = tk.Frame(txt_card, bg=ui.SURFACE, padx=gap + 6, pady=round(5 * s))
         txt_header.pack(fill="x")
-        ui.symbol(txt_header, "ocr", round(16 * s)).pack(side="left")
-        tk.Label(txt_header, text="辨識文字", bg=ui.PANEL, fg=ui.TEXT,
-                 font=ui.font(s, 13, True)).pack(side="left", padx=gap)
+        tk.Label(txt_header, text="辨識文字", bg=ui.SURFACE, fg=ui.TEXT,
+                 font=ui.font(s, 13, True)).pack(side="left")
         ui.button(txt_header, "複製文字", self._copy_selected_text, s, glyph="copy").pack(side="right")
         ui.button(txt_header, "儲存修改", self._save_edited_text, s, tone="quiet").pack(side="right", padx=gap)
         self._text_meta_var = tk.StringVar()
-        tk.Label(txt_header, textvariable=self._text_meta_var, bg=ui.PANEL, fg=ui.MUTED,
-                 font=ui.font(s, 12)).pack(side="left")
+        tk.Label(txt_header, textvariable=self._text_meta_var, bg=ui.SURFACE, fg=ui.MUTED,
+                 font=ui.font(s, 12)).pack(side="left", padx=gap)
         txt_wrap = tk.Frame(txt_card, bg=ui.SURFACE)
         txt_wrap.pack(fill="both", expand=True)
         self.text_box = ui.text_area(txt_wrap, s)
         self.text_box.bind("<FocusOut>", lambda _e: self._auto_save_text_quietly())
         self.text_box.bind("<KeyRelease>", lambda _e: self._update_text_meta_label(self.text_box.get("1.0", "end-1c")))
         paned.add(img_card, minsize=round(225 * s), stretch="always")
-        paned.add(txt_card, minsize=round(105 * s), height=round(178 * s), stretch="never")
+        self._text_panel_height = round(178 * s)
+        self._text_panel_open = False
+        self._text_meta_var.trace_add("write", lambda *_a: self._refresh_ocr_toggle())
+        self._refresh_ocr_toggle()
+
+    def _toggle_text_panel(self, show: bool | None = None) -> None:
+        show = (not self._text_panel_open) if show is None else show
+        if show == self._text_panel_open:
+            return
+        self._text_panel_open = show
+        if show:
+            self._paned.add(self._txt_card, minsize=round(105 * self.ui_scale),
+                            height=self._text_panel_height, stretch="never")
+        else:
+            self._auto_save_text_quietly()
+            self._text_panel_height = max(round(105 * self.ui_scale), self._txt_card.winfo_height())
+            self._paned.forget(self._txt_card)
+            self.editor_canvas.focus_set()
+        self._refresh_ocr_toggle()
+
+    def _refresh_ocr_toggle(self) -> None:
+        meta = self._text_meta_var.get()
+        count = "" if not meta or meta == "無文字" else f"  {meta.split('·')[-1].strip()}"
+        arrow = "▾" if self._text_panel_open else "▴"
+        self._ocr_toggle.configure(text=f"辨識文字{count}  {arrow}")
+
+    def _shortcut_help_text(self) -> str:
+        lines = ["標註工具"] + [f"  {key}    {name}" for _m, name, key, _c in ui.BASIC_TOOLS + ui.EXTRA_TOOLS]
+        lines += ["", "操作", "  數字鍵    直接標上該數字", "  Ctrl+Z    復原（Backspace 亦可）",
+                  "  Ctrl+C / Enter    複製圖片", "  Ctrl+T    釘選到桌面", "  F2    改名",
+                  "  滾輪    縮放（Ctrl+0 適應、Ctrl+1 原尺寸）", "  空白鍵＋拖曳    平移",
+                  "  PrtSc    擷取新圖", "", "按 ? 或 Esc 關閉"]
+        return "\n".join(lines)
+
+    def _toggle_shortcut_help(self) -> None:
+        if self._help_popup is not None and self._help_popup.winfo_exists():
+            self._help_popup.destroy()
+            self._help_popup = None
+            self.editor_canvas.focus_set()
+            return
+        s = self.ui_scale
+        pop = self._help_popup = tk.Toplevel(self.win)
+        pop.overrideredirect(True)
+        pop.attributes("-topmost", True)
+        pop.configure(bg=ui.PANEL)
+        tk.Label(pop, text=self._shortcut_help_text(), justify="left", bg=ui.PANEL, fg=ui.TEXT,
+                 font=ui.font(s, 12), padx=round(18 * s), pady=round(14 * s)).pack()
+        pop.update_idletasks()
+        btn = self._help_btn
+        x = btn.winfo_rootx() + btn.winfo_width() - pop.winfo_reqwidth()
+        y = btn.winfo_rooty() - pop.winfo_reqheight() - round(6 * s)
+        pop.geometry(f"+{max(0, x)}+{max(0, y)}")
+        for w in (pop, *pop.winfo_children()):
+            w.bind("<Button-1>", lambda _e: self._toggle_shortcut_help())
+        pop.bind("<Escape>", lambda _e: self._toggle_shortcut_help())
 
     def _sync_layers(self) -> None:
         # 清單從最上層開始，螢光筆固定墊底；滑鼠移動時不重建相同的清單。
@@ -672,9 +718,6 @@ class HistoryWindow:
                     fg=ui.MUTED,
                     font=ui.font(s, 12, True),
                 ).pack(side="left")
-                tk.Frame(hdr, bg=ui.LINE, height=max(1, int(round(s)))).pack(
-                    side="left", fill="x", expand=True, padx=(int(8 * s), 0), pady=(int(2 * s), 0)
-                )
                 hdr.bind("<MouseWheel>", self._on_cards_wheel)
             self._card_widgets.append(self._build_card(idx))
 
@@ -752,7 +795,7 @@ class HistoryWindow:
 
         pill = entry["pill"]
         if layer_count > 0 and pill is None:
-            pill = entry["pill"] = tk.Label(entry["title_row"], bg=ui.ACCENT, fg=ui.CANVAS, font=ui.font(s, 11, True))
+            pill = entry["pill"] = tk.Label(entry["title_row"], bg=ui.BUTTON, fg=ui.TEXT, font=ui.font(s, 11, True))
             pill.pack(side="right")
             self._bind_card_events(pill, entry["idx"])
         elif layer_count <= 0 and pill is not None:
@@ -771,7 +814,7 @@ class HistoryWindow:
             return
         entry = self._card_widgets[idx]
         if idx == self._selected_capture_idx:
-            bg, accent = ui.SELECT, ui.ACCENT
+            bg, accent = ui.SELECT, ui.TEXT
         elif entry["hover"]:
             bg, accent = ui.BUTTON, ui.BUTTON
         else:
@@ -1300,6 +1343,9 @@ class HistoryWindow:
         if keysym == "F2" or (ctrl_held and keysym.lower() == "r"):
             self._prompt_rename()
             return "break"
+        if event.char == "?" and not typing:
+            self._toggle_shortcut_help()
+            return "break"
         if ctrl_held and keysym.lower() == "c":
             self._copy_selected_image()
             return "break"
@@ -1418,14 +1464,20 @@ class HistoryWindow:
                [(f"{sec} 秒後擷圖（抓選單）", f"capture_delay:{sec}") for sec in delays]
 
     def _show_capture_menu(self) -> None:
-        if not self.on_command:
-            return
+        """「⋯」選單：暫存匣、其他擷圖方式、快捷鍵設定與結束常駐。"""
         menu = tk.Menu(self.win, tearoff=False)
-        for label, cmd in self._capture_menu_items():
-            menu.add_command(label=label, command=lambda c=cmd: self.on_command and self.on_command(c))
-        menu.add_separator()
-        menu.add_command(label="快捷鍵設定…", command=lambda: self.on_command and self.on_command("hotkey_settings"))
-        btn = self._capture_menu_btn
+        menu.add_command(label="開啟暫存匣", command=self._open_folder)
+        menu.add_command(label="重新整理清單", command=self.refresh_list)
+        if self.on_command:
+            menu.add_separator()
+            for label, cmd in self._capture_menu_items():
+                menu.add_command(label=label, command=lambda c=cmd: self.on_command and self.on_command(c))
+            menu.add_separator()
+            menu.add_command(label="快捷鍵設定…", command=lambda: self.on_command and self.on_command("hotkey_settings"))
+        if self.on_quit_app:
+            menu.add_separator()
+            menu.add_command(label="結束常駐", command=self.on_quit_app)
+        btn = self._more_btn
         try:
             menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
         finally:
@@ -1473,7 +1525,6 @@ class HistoryWindow:
 
     def _flash_status(self, msg: str, is_error: bool = False) -> None:
         self._status_lbl.configure(fg="#F87171" if is_error else "#34D399")
-        self._shortcuts.pack_forget()
         self._status_var.set(msg)
         if self._status_timer:
             self.win.after_cancel(self._status_timer)
@@ -1482,4 +1533,3 @@ class HistoryWindow:
     def _restore_shortcuts(self) -> None:
         self._status_timer = None
         self._status_var.set("")
-        self._shortcuts.pack(side="left", fill="x", expand=True, padx=round(8 * self.ui_scale))
