@@ -51,6 +51,8 @@ user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+user32.UnregisterClassW.restype = wintypes.BOOL
 user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
 user32.SetTimer.restype = ctypes.c_size_t
 user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
@@ -759,7 +761,11 @@ class Win32TrayAndHotkeyHost:
         user32.UnregisterHotKey(hwnd, HOTKEY_ID_BACKUP)
         if self._nid:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+        # 不解除註冊的話，同一程序再次啟動會沿用這次的（已失效的）視窗程序
+        user32.UnregisterClassW(class_name, hinst)
 
     def stop(self) -> None:
         if self._hwnd:
             user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)  # 等圖示、熱鍵與鍵盤 Hook 都清乾淨
