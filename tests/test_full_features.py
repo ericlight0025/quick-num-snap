@@ -263,6 +263,36 @@ class TestOverlayFeatures(UiTestCase):
         self.assertEqual(self.results[0].saved.txt_path.read_text(encoding="utf-8"), "訂單 12500 已付")
 
 
+@unittest.skipUnless(sys.platform == "win32", "需要 Windows 輸入法 API")
+class TestImeOnWindows(UiTestCase):
+    """直接問 Windows：目前取得鍵盤焦點的視窗到底有沒有掛著輸入法。"""
+
+    def assert_ime(self, widget: tk.Misc, expected: bool) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        imm, user = ctypes.windll.imm32, ctypes.windll.user32
+        user.GetFocus.restype = wintypes.HWND
+        imm.ImmGetContext.argtypes, imm.ImmGetContext.restype = [wintypes.HWND], ctypes.c_void_p
+        widget.focus_force()
+        self.root.update()
+        focus = user.GetFocus()
+        self.assertTrue(focus)
+        self.assertEqual(bool(imm.ImmGetContext(focus)), expected)
+
+    def test_editor(self) -> None:
+        save_capture_pair(Image.new("RGB", (200, 120), "white"), "", self.dir)
+        hw = HistoryWindow(self.root, self.cfg)
+        for widget, expected in ((hw.text_box, True), (hw.editor_canvas, False), (hw.text_box, True)):
+            self.assert_ime(widget, expected)
+
+    def test_overlay(self) -> None:
+        ov = TestOverlayFeatures.open(self)  # type: ignore[arg-type]
+        for widget, expected in ((ov.canvas, False), (ov._ocr_text_widget, True), (ov.canvas, False)):
+            self.assert_ime(widget, expected)
+        ov._cancel()
+
+
 class TestEditorFeatures(UiTestCase):
     def open(self, texts: tuple[str, ...] = ("文字內容",)) -> HistoryWindow:
         for i, t in enumerate(texts):
@@ -445,22 +475,6 @@ class TestEditorFeatures(UiTestCase):
             self.c.focus_force()
             hw.win.update()
             self.assertEqual(ime.call_args.args[1], False)
-
-    @unittest.skipUnless(sys.platform == "win32", "需要 Windows 輸入法 API")
-    def test_ime_context_really_detached_on_windows(self) -> None:
-        import ctypes
-        from ctypes import wintypes
-
-        imm, user = ctypes.windll.imm32, ctypes.windll.user32
-        user.GetFocus.restype = wintypes.HWND
-        imm.ImmGetContext.argtypes, imm.ImmGetContext.restype = [wintypes.HWND], ctypes.c_void_p
-        hw = self.open()
-        for widget, expect_ime in ((hw.text_box, True), (self.c, False), (hw.text_box, True)):
-            widget.focus_force()
-            hw.win.update()
-            focus = user.GetFocus()
-            self.assertTrue(focus)
-            self.assertEqual(bool(imm.ImmGetContext(focus)), expect_ime)
 
     def test_quit_saves_unsaved_text(self) -> None:
         from quick_num_snap.__main__ import QuickNumSnapApp

@@ -52,8 +52,8 @@ user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
-user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-user32.GetAncestor.restype = wintypes.HWND
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
 imm32.ImmAssociateContextEx.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.DWORD]
 imm32.ImmAssociateContextEx.restype = wintypes.BOOL
 user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
@@ -245,11 +245,12 @@ def grab_virtual_screen() -> tuple[Image.Image, tuple[int, int, int, int]]:
 
 def set_ime_enabled(hwnd: int, enabled: bool) -> None:
     """開關視窗的輸入法。注音等輸入法開著時，數字與 P／H／B 快捷鍵會被吃掉，因此畫布取得焦點時要關閉。"""
-    ga_root, iace_default = 2, 0x0010
-    # Tk 的鍵盤焦點實際落在最外層視窗，而非畫布本身
-    for target in {hwnd, user32.GetAncestor(hwnd, ga_root)}:
-        if target:
-            imm32.ImmAssociateContextEx(target, None, iace_default if enabled else 0)
+    iace_default = 0x0010
+    # Tk 的鍵盤焦點落在畫布與最外層視窗之間的某一層，因此從畫布往上每一層都要設定
+    target: int | None = hwnd
+    while target:
+        imm32.ImmAssociateContextEx(target, None, iace_default if enabled else 0)
+        target = user32.GetParent(target)
 
 
 def _open_clipboard_with_retry(retries: int = 6, delay_sec: float = 0.02) -> bool:
