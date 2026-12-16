@@ -25,6 +25,27 @@ class AppConfig:
     ocr_enabled: bool = True
     ocr_upscale_min_height: int = 720
     ocr_timeout_sec: float = 6.0
+    # 額外擷圖方式（系統匣選單一定有）。熱鍵預設不綁定，避免搶走其他軟體的快捷鍵；
+    # 需要時在 config.json 填入例如 "Ctrl+Alt+W"、"F9"。
+    window_hotkey: str = ""
+    screen_hotkey: str = ""
+    repeat_region_hotkey: str = ""
+    delay_hotkey: str = ""
+    capture_delay_sec: int = 3
+
+    def command_hotkeys(self) -> dict[str, str]:
+        return {
+            "capture_window": self.window_hotkey,
+            "capture_screen": self.screen_hotkey,
+            "capture_repeat": self.repeat_region_hotkey,
+            "capture_delay": self.delay_hotkey,
+        }
+
+    def delay_seconds(self) -> int:
+        try:
+            return max(1, min(60, int(self.capture_delay_sec)))
+        except (TypeError, ValueError):
+            return 3
 
     def resolved_temp_dir(self, base_dir: Path | None = None) -> Path:
         root = base_dir or PACKAGE_ROOT

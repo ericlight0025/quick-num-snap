@@ -14,13 +14,21 @@ from types import TracebackType
 
 from .capture_overlay import CaptureOverlay, CaptureResult
 from .config import AppConfig, load_config
+from PIL import Image
+
 from .history_window import HistoryWindow
 from .logging_utils import get_logger, setup_logging
 from .ocr_engine import WindowsOcrWorker
+from .pin_window import PinWindow
+from .storage import list_recent_captures, load_last_region, save_last_region
 from .win32_bridge import (
     SingleInstanceMutex,
     Win32TrayAndHotkeyHost,
+    active_window_rect,
+    cursor_position,
     enable_per_monitor_dpi_awareness,
+    get_virtual_screen_rect,
+    monitor_bounds,
     replace_older_instance,
     signal_existing_instance_capture,
     signal_existing_instance_history,
@@ -64,9 +72,14 @@ class QuickNumSnapApp:
         self._editor_was_visible_before_capture: bool = False
         self._history_win: HistoryWindow | None = None
         self._tray_host: Win32TrayAndHotkeyHost | None = None
+        # 直接套用的擷圖範圍（擷取視窗／整個螢幕／重複上次範圍）；None 代表照舊讓使用者框選
+        self._pending_region: tuple[int, int, int, int] | None = None
+        self._delay_job: str | None = None
+        self._delay_left: int = 0
+        self.pins: list[PinWindow] = []
 
     def is_capturing(self) -> bool:
-        return self._active_overlay is not None or self._capture_pending
+        return self._active_overlay is not None or self._capture_pending or self._delay_job is not None
 
     def start(self) -> None:
         logger.info("QuickNumSnap 啟動 (mode=%s, show_on_start=%s)", self.mode, self.show_window_on_start)
@@ -90,9 +103,12 @@ class QuickNumSnapApp:
             use_print_screen=self.config.use_print_screen,
             backup_hotkey=self.config.backup_hotkey,
             is_busy_fn=self.is_capturing,
+            command_hotkeys=self.config.command_hotkeys(),
         )
         self._tray_host.start()
         logger.info("系統匣與熱鍵已啟動 (prtsc_mode=%s, backup=%r)", self._tray_host.prtsc_mode, self.config.backup_hotkey)
+        if self._tray_host.failed_hotkeys:
+            logger.warning("下列擷圖熱鍵已被其他程式佔用，改用系統匣選單：%s", self._tray_host.failed_hotkeys)
 
         if self.show_window_on_start:
             self._open_editor_window()
@@ -111,24 +127,57 @@ class QuickNumSnapApp:
         try:
             while True:
                 cmd = self.cmd_queue.get_nowait()
-                if cmd == "capture":
-                    self.trigger_capture()
-                elif cmd == "history":
-                    self._open_editor_window()
-                elif cmd == "open_dir":
-                    os.startfile(str(self.config.resolved_temp_dir()))
-                elif cmd == "exit":
+                if cmd == "exit":
                     self._quit_app()
                     return
+                self.handle_command(cmd)
         except queue.Empty:
             pass
         except OSError as exc:
             messagebox.showerror("Quick Num Snap", f"無法完成操作，請檢查檔案或權限。\n{exc}")
         self.root.after(40, self._poll_commands)
 
-    def trigger_capture(self) -> None:
-        if self._quit_deadline is not None or self._active_overlay is not None or self._capture_pending:
+    def handle_command(self, cmd: str) -> None:
+        """系統匣選單、熱鍵與編輯視窗共用的指令。"""
+        name, _, arg = cmd.partition(":")
+        if name == "capture":
+            self.trigger_capture()
+        elif name in ("capture_window", "capture_screen", "capture_repeat"):
+            self.trigger_capture(mode=name.removeprefix("capture_"))
+        elif name == "capture_delay":
+            self.start_delayed_capture(int(arg) if arg.isdigit() else self.config.delay_seconds())
+        elif name == "cancel_delay":
+            self.cancel_delayed_capture()
+        elif name == "pin_latest":
+            self.pin_latest()
+        elif name == "history":
+            self._open_editor_window()
+        elif name == "open_dir":
+            os.startfile(str(self.config.resolved_temp_dir()))
+        elif name == "exit":
+            self._quit_app()
+
+    def region_for_mode(self, mode: str) -> tuple[int, int, int, int] | None:
+        """擷圖範圍（虛擬桌面實體像素）。找不到時回傳 None，退回一般框選，不會什麼都沒發生。"""
+        if mode == "window":
+            return active_window_rect()
+        if mode == "screen":
+            point = cursor_position()
+            vx, vy, vw, vh = get_virtual_screen_rect()
+            if point is None or vw <= 0 or vh <= 0:
+                return None
+            return monitor_bounds(point[0], point[1], (vx, vy, vx + vw, vy + vh))
+        if mode == "repeat":
+            return load_last_region(self.config.resolved_temp_dir())
+        return None
+
+    def trigger_capture(self, mode: str = "select") -> None:
+        if self._quit_deadline is not None or self.is_capturing():
             return
+        # 先決定範圍再隱藏編輯視窗：從系統匣選單觸發時，「目前視窗」要在 Z 順序還沒變動前找出來
+        self._pending_region = self.region_for_mode(mode)
+        if mode != "select" and self._pending_region is None:
+            logger.info("擷圖方式 %s 找不到可用範圍，改為一般框選", mode)
 
         # 若編輯視窗目前開著，先暫時隱藏 150ms 再擷取螢幕，避免拍到視窗本身
         if self._history_win is not None and self._history_win.win.winfo_exists():
@@ -148,13 +197,74 @@ class QuickNumSnapApp:
         self._capture_pending = False
         if self._active_overlay is not None:
             return
+        region, self._pending_region = self._pending_region, None
         self._active_overlay = CaptureOverlay(
             root=self.root,
             config=self.config,
             ocr_worker=self.ocr_worker,
             on_complete=self._on_capture_done,
             on_late_ocr=self._on_late_ocr,
+            region=region,
         )
+
+    # ---------------- 延遲擷圖 ----------------
+    def start_delayed_capture(self, seconds: int) -> None:
+        """倒數期間不開任何視窗（只換系統匣圖示），使用者打開的右鍵選單或下拉選單才不會被關掉。"""
+        if self._quit_deadline is not None or self.is_capturing():
+            return
+        if self._history_win is not None and self._history_win.win.winfo_exists():
+            self._history_win.flush_pending_edits()
+        self._editor_was_visible_before_capture = bool(self._history_win is not None and self._history_win.is_visible())
+        if self._editor_was_visible_before_capture:
+            self._history_win.win.withdraw()
+        self._delay_left = max(1, int(seconds))
+        logger.info("延遲 %d 秒後擷圖", self._delay_left)
+        self._delay_tick()
+
+    def _delay_tick(self) -> None:
+        if self._delay_left <= 0:
+            self._delay_job = None
+            if self._tray_host is not None:
+                self._tray_host.set_countdown(None)
+            self._pending_region = None
+            self._launch_overlay_now()
+            return
+        if self._tray_host is not None:
+            self._tray_host.set_countdown(self._delay_left)
+        self._delay_left -= 1
+        self._delay_job = self.root.after(1000, self._delay_tick)
+
+    def cancel_delayed_capture(self) -> None:
+        if self._delay_job is None:
+            return
+        self.root.after_cancel(self._delay_job)
+        self._delay_job = None
+        if self._tray_host is not None:
+            self._tray_host.set_countdown(None)
+        if self._editor_was_visible_before_capture:
+            self._open_editor_window()
+
+    # ---------------- 釘選 ----------------
+    def pin_image(self, image: Image.Image, title: str = "") -> PinWindow:
+        pin = PinWindow(self.root, image, title, on_close=lambda p: p in self.pins and self.pins.remove(p))
+        self.pins.append(pin)
+        return pin
+
+    def pin_latest(self) -> PinWindow | None:
+        if self._history_win is not None and self._history_win.win.winfo_exists():
+            self._history_win.flush_pending_edits()  # 釘上去的要是剛改好的版本
+        caps = list_recent_captures(self.config.resolved_temp_dir(), limit=1)
+        if not caps:
+            if self._tray_host is not None:
+                self._tray_host.show_balloon("Quick Num Snap", "還沒有擷圖可以釘選，請先按 PrintScreen 擷一張。")
+            return None
+        try:
+            with Image.open(caps[0].png_path) as im:
+                image = im.convert("RGB")
+        except OSError as exc:
+            logger.warning("讀取最新擷圖失敗：%s", exc)
+            return None
+        return self.pin_image(image, caps[0].stem)
 
     def _on_late_ocr(self, txt_path: Path, text: str) -> None:
         if self._history_win is not None and self._history_win.win.winfo_exists():
@@ -168,6 +278,8 @@ class QuickNumSnapApp:
     def _on_capture_done(self, result: CaptureResult | None) -> None:
         self._active_overlay = None
         self._remember_saved_ocr(result)
+        if result is not None and result.region is not None:
+            save_last_region(self.config.resolved_temp_dir(), result.region)
         if result is not None:
             if self.config.open_editor_after_capture or self._editor_was_visible_before_capture:
                 self._open_editor_window(select_stem=result.saved.stem)
@@ -178,6 +290,8 @@ class QuickNumSnapApp:
         def _done(res: CaptureResult | None) -> None:
             self._active_overlay = None
             self._remember_saved_ocr(res)
+            if res is not None and res.region is not None:
+                save_last_region(self.config.resolved_temp_dir(), res.region)
             if res is not None and self.config.open_editor_after_capture:
                 self._open_editor_window(select_stem=res.saved.stem)
                 if self._history_win is not None:
@@ -202,6 +316,8 @@ class QuickNumSnapApp:
             config=self.config,
             on_trigger_capture=self.trigger_capture,
             on_quit_app=self._quit_app if self.mode == "tray" else None,
+            on_command=self.handle_command,
+            on_pin=self.pin_image,
         )
         if select_stem:
             self._history_win.focus_and_select(target_stem=select_stem)

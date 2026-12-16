@@ -9,5 +9,10 @@
   "badge_color": "#E53935",
   "ocr_enabled": true,
   "ocr_upscale_min_height": 720,
-  "ocr_timeout_sec": 6.0
+  "ocr_timeout_sec": 6.0,
+  "window_hotkey": "",
+  "screen_hotkey": "",
+  "repeat_region_hotkey": "",
+  "delay_hotkey": "",
+  "capture_delay_sec": 3
 }
