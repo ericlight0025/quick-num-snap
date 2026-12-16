@@ -653,6 +653,7 @@ class HistoryWindow:
 
     # ---------------- 清單載入與切換 ----------------
     def refresh_list(self, select_stem: str | None = None) -> None:
+        self.flush_pending_edits()
         temp_dir = self.config.resolved_temp_dir()
         self.captures = list_recent_captures(temp_dir, limit=self.config.max_temp_items)
         self._count_var.set(f"({len(self.captures)})")
@@ -879,8 +880,15 @@ class HistoryWindow:
             self._card_widgets[idx]["hover"] = on
             self._refresh_card_styles()
 
+    def flush_pending_edits(self) -> None:
+        """離開目前這張圖之前，先存下打到一半的數字與尚未儲存的文字修改。"""
+        if self._typing_text:
+            self._commit_typing_in_editor()
+        self._auto_save_text_quietly()
+
     def _on_card_click(self, idx: int) -> None:
         if idx != self._selected_capture_idx:
+            self.flush_pending_edits()
             self._load_capture_into_editor(idx)
         self._refresh_card_styles()
 
@@ -1477,13 +1485,18 @@ class HistoryWindow:
             if low_k in ("h", "m"):
                 self._set_tool_mode("highlighter")
                 return "break"
-            if keysym == "bracketleft":
-                sc = self._session.adjust_scale(-1)
-                self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
-                return "break"
-            if keysym == "bracketright":
-                sc = self._session.adjust_scale(1)
-                self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
+            # Tk 8.6 回報 bracketleft／bracketright，Tk 9 直接回報 [ ]
+            if keysym in ("bracketleft", "bracketright", "[", "]"):
+                steps = 1 if keysym in ("bracketright", "]") else -1
+                hit_idx = self._session.hit_test(*self._canvas_to_image_coords(*self._mouse_canvas_pos))
+                if hit_idx is not None:
+                    self._push_undo_snapshot()
+                    self._session.adjust_scale(steps, target_index=hit_idx)
+                    self._redraw_editor_canvas()
+                    self._persist_layers_and_sync_clipboard("已調整圖層大小並同步剪貼簿")
+                else:
+                    sc = self._session.adjust_scale(steps)
+                    self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
                 return "break"
 
         if not self._typing_text and self._selected_layer_idx is not None:
@@ -1616,7 +1629,7 @@ class HistoryWindow:
             return
         cap = self.captures[self._selected_capture_idx]
         new_txt = self.text_box.get("1.0", "end-1c").strip()
-        if new_txt != cap.text:
+        if new_txt != cap.text.strip() and cap.png_path.exists():
             update_capture_text(cap.txt_path, new_txt)
             cap.text = new_txt
             self._update_text_meta_label(new_txt)

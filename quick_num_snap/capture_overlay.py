@@ -946,12 +946,13 @@ class CaptureOverlay:
             if low_k in ("h", "m"):
                 self._set_tool_mode("highlighter")
                 return "break"
-            if keysym == "bracketleft":
-                self.session.adjust_scale(-1)
-                self._update_hint_bar()
-                return "break"
-            if keysym == "bracketright":
-                self.session.adjust_scale(1)
+            # Tk 8.6 回報 bracketleft／bracketright，Tk 9 直接回報 [ ]
+            if keysym in ("bracketleft", "bracketright", "[", "]") and self.region:
+                rel_x = float(self._mouse_pos[0] - self.region[0])
+                rel_y = float(self._mouse_pos[1] - self.region[1])
+                steps = 1 if keysym in ("bracketright", "]") else -1
+                self.session.adjust_scale(steps, target_index=self.session.hit_test(rel_x, rel_y))
+                self._redraw_annotations()
                 self._update_hint_bar()
                 return "break"
 

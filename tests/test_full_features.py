@@ -1,0 +1,386 @@
+"""逐項驗收 README 列出的操作功能：以真實滑鼠／鍵盤事件驅動擷圖畫面與編輯視窗。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import tkinter as tk
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from quick_num_snap.capture_overlay import CaptureOverlay
+from quick_num_snap.config import AppConfig
+from quick_num_snap.history_window import HistoryWindow
+from quick_num_snap.ocr_engine import OcrOutcome, WindowsOcrWorker
+from quick_num_snap.storage import list_recent_captures, load_capture_layers, save_capture_pair
+
+SHIFT, CTRL, BUTTON1, BUTTON2 = 0x0001, 0x0004, 0x0100, 0x0200
+
+
+class UiTestCase(unittest.TestCase):
+    """共用：暫存資料夾、Tk root、攔截剪貼簿，並把 Tk callback 內的例外視為測試失敗。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.cfg = AppConfig(temp_dir=str(self.dir), ocr_enabled=False)
+        self.images: list[Image.Image] = []
+        self.texts: list[str] = []
+        for mod in ("capture_overlay", "history_window"):
+            for name, sink in (("copy_image_to_clipboard", self.images), ("copy_text_to_clipboard", self.texts)):
+                p = patch(f"quick_num_snap.{mod}.{name}", side_effect=lambda v, s=sink: (s.append(v), True)[1])
+                p.start()
+                self.addCleanup(p.stop)
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.errors: list[BaseException] = []
+        self.root.report_callback_exception = lambda _t, exc, _tb: self.errors.append(exc)
+        self.addCleanup(lambda: self.assertEqual(self.errors, []))
+        self.addCleanup(self.root.destroy)
+
+    def click(self, w: tk.Misc, x: float, y: float, button: int = 1) -> None:
+        self.drag(w, (x, y), (x, y), button=button)
+
+    def drag(self, w: tk.Misc, a: tuple[float, float], b: tuple[float, float], button: int = 1, state: int = 0) -> None:
+        held = {1: BUTTON1, 2: BUTTON2, 3: 0x0400}[button] | state
+        w.event_generate("<Motion>", x=int(a[0]), y=int(a[1]))
+        w.event_generate(f"<ButtonPress-{button}>", x=int(a[0]), y=int(a[1]), state=state)
+        if a != b:
+            for i in range(1, 9):
+                x, y = a[0] + (b[0] - a[0]) * i / 8, a[1] + (b[1] - a[1]) * i / 8
+                w.event_generate(f"<B{button}-Motion>", x=int(x), y=int(y), state=held)
+        if w.winfo_exists():  # 右鍵取消會立即關閉擷圖畫面
+            w.event_generate(f"<ButtonRelease-{button}>", x=int(b[0]), y=int(b[1]), state=held)
+        self.root.update()
+
+    def key(self, w: tk.Misc, *keys: str, state: int = 0) -> None:
+        w.focus_force()
+        w.update()
+        for k in keys:
+            w.event_generate(f"<KeyPress-{k}>", state=state)
+            if w.winfo_exists():  # Enter／Esc 可能已關閉視窗
+                w.event_generate(f"<KeyRelease-{k}>", state=state)
+        self.root.update()
+
+    def wheel(self, w: tk.Misc, x: float, y: float, up: bool = True, state: int = 0) -> None:
+        w.event_generate("<MouseWheel>", x=int(x), y=int(y), delta=120 if up else -120, state=state)
+        w.update()
+
+
+class TestOverlayFeatures(UiTestCase):
+    """擷圖當下的畫面。選取範圍固定為 (50,50)-(650,350)。"""
+
+    def open(self, select: bool = True, worker: WindowsOcrWorker | None = None) -> CaptureOverlay:
+        self.results: list = []
+        self.worker = worker or WindowsOcrWorker()
+        self.addCleanup(self.worker.close)
+        screen = Image.new("RGB", (900, 700), "white")
+        with patch("quick_num_snap.capture_overlay.grab_virtual_screen", return_value=(screen, (0, 0, 900, 700))):
+            ov = CaptureOverlay(self.root, self.cfg, self.worker, on_complete=self.results.append)
+        ov.top.update()
+        if select:
+            self.drag(ov.canvas, (50, 50), (650, 350))
+            self.assertEqual(ov.region, (50, 50, 650, 350))
+        return ov
+
+    def test_selection_reverse_drag_tiny_and_ctrl_a(self) -> None:
+        ov = self.open(select=False)
+        self.drag(ov.canvas, (100, 100), (104, 103))
+        self.assertEqual(ov.phase, "selecting")  # 太小視為誤觸
+        self.drag(ov.canvas, (400, 300), (100, 80))
+        self.assertEqual(ov.region, (100, 80, 400, 300))
+        ov._cancel()
+        ov = self.open(select=False)
+        self.key(ov.canvas, "a", state=CTRL)
+        self.assertEqual(ov.region, (0, 0, 900, 700))
+        ov._cancel()
+
+    def test_escape_and_right_click_cancel_without_saving(self) -> None:
+        ov = self.open()
+        self.key(ov.canvas, "Escape")
+        self.assertEqual(self.results, [None])
+        ov = self.open(select=False)
+        self.click(ov.canvas, 200, 200, button=3)
+        self.assertEqual(self.results, [None])
+        self.assertEqual(list(self.dir.glob("*.png")), [])
+
+    def test_badges_fill_gap_move_nudge_scale_delete_undo(self) -> None:
+        ov = self.open()
+        c, items = ov.canvas, ov.session.items
+        for x in (150, 250, 350):
+            self.click(c, x, 150)
+        self.assertEqual([i.text for i in items], ["1", "2", "3"])
+        self.click(c, 250, 150, button=3)
+        self.click(c, 250, 250)
+        self.assertEqual([i.text for i in items], ["1", "3", "2"])
+
+        self.drag(c, (250, 250), (300, 280))
+        self.assertEqual((items[2].x, items[2].y), (250, 230))
+        self.key(c, "Right")
+        self.key(c, "Down", state=SHIFT)
+        self.assertEqual((items[2].x, items[2].y), (251, 240))
+
+        before = items[2].scale
+        self.wheel(c, 301, 290)
+        self.assertGreater(items[2].scale, before)
+        self.wheel(c, 301, 290, up=False)
+        self.assertAlmostEqual(items[2].scale, before)
+
+        self.key(c, "Delete")
+        self.assertEqual([i.text for i in items], ["1", "3"])
+        self.key(c, "z", state=CTRL)
+        self.assertEqual([i.text for i in items], ["1"])
+        ov._cancel()
+
+    def test_bracket_keys_resize_pointed_layer(self) -> None:
+        """README：指在圖層上轉滾輪（或按 [ ]）調整粗細大小。"""
+        ov = self.open()
+        self.click(ov.canvas, 200, 200)
+        before = ov.session.items[0].scale
+        self.key(ov.canvas, "bracketright")
+        self.assertGreater(ov.session.items[0].scale, before)
+        self.key(ov.canvas, "bracketleft")
+        self.assertAlmostEqual(ov.session.items[0].scale, before)
+        ov._cancel()
+
+    def test_typing_numbers_commit_edit_and_cancel(self) -> None:
+        ov = self.open()
+        c = ov.canvas
+        c.event_generate("<Motion>", x=200, y=200)
+        self.key(c, "1", "2", "comma", "5", "0", "9", "BackSpace", "0", "space")
+        c.event_generate("<Motion>", x=400, y=200)
+        self.key(c, "8", "0")
+        c.event_generate("<Motion>", x=500, y=300)  # 移開滑鼠即定案
+        c.update()
+        self.assertEqual([(i.kind, i.text) for i in ov.session.items], [("number", "12,500"), ("number", "80")])
+        self.key(c, "7", "Escape")
+        self.assertFalse(ov._closed)  # 輸入中按 Esc 只取消輸入
+        self.assertEqual(len(ov.session.items), 2)
+        ov._cancel()
+
+    def test_strokes_can_be_moved_scaled_and_deleted(self) -> None:
+        ov = self.open()
+        c = ov.canvas
+        for k, y in (("p", 120), ("h", 220)):
+            self.key(c, k)
+            self.drag(c, (100, y), (300, y))
+        self.key(c, "b")
+        for i, y in ((0, 120), (1, 220)):
+            it = ov.session.items[i]
+            x0, y0, s0 = it.x, it.y, it.scale
+            self.drag(c, (200, y), (220, y + 10))
+            self.assertEqual((it.x - x0, it.y - y0), (20, 10))
+            self.wheel(c, 220, y + 10)
+            self.assertGreater(it.scale, s0)
+        self.click(c, 220, 130, button=3)
+        self.assertEqual([i.kind for i in ov.session.items], ["highlighter"])
+        ov._cancel()
+
+    def test_enter_saves_pair_layers_latest_and_clipboard(self) -> None:
+        ov = self.open()
+        self.click(ov.canvas, 150, 150)
+        self.key(ov.canvas, "Return")
+        saved = self.results[0].saved
+        self.assertTrue(saved.png_path.exists() and saved.txt_path.exists())
+        self.assertTrue((self.dir / "latest.txt").exists())
+        self.assertEqual(self.images[0].size, (600, 300))
+        self.assertEqual(len(load_capture_layers(saved)[1].items), 1)
+
+    def test_f2_prename(self) -> None:
+        ov = self.open()
+        self.key(ov.canvas, "F2")
+        dlg = [w for w in ov.top.winfo_children() if isinstance(w, tk.Toplevel)][0]
+        entry = self.find(dlg, tk.Entry)
+        entry.delete(0, "end")
+        entry.insert(0, "報價:單")
+        self.key(entry, "Return")
+        self.key(ov.canvas, "Return")
+        self.assertEqual(self.results[0].saved.stem, "報價_單")
+
+    @staticmethod
+    def find(w: tk.Misc, cls: type) -> tk.Misc:
+        stack = [w]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, cls):
+                return cur
+            stack.extend(cur.winfo_children())
+        raise AssertionError(f"找不到 {cls}")
+
+    def test_ocr_text_shown_edited_copied_and_saved(self) -> None:
+        self.cfg.ocr_enabled = True
+        worker = WindowsOcrWorker()
+        with patch.object(worker, "recognize_async", side_effect=lambda _img, cb: cb(OcrOutcome(True, "訂單 12500", 5, 1))):
+            ov = self.open(worker=worker)
+        ov.top.update()
+        box = ov._ocr_text_widget
+        self.assertEqual(box.get("1.0", "end-1c"), "訂單 12500")
+        ov._copy_ocr_box_text()
+        self.assertEqual(self.texts, ["訂單 12500"])
+        box.insert("end", " 已付")
+        self.key(box, "Right")  # 一般打字會帶有按鍵事件，程式據此得知使用者改過
+        ov._finish_and_save()
+        self.assertEqual(self.results[0].saved.txt_path.read_text(encoding="utf-8"), "訂單 12500 已付")
+
+
+class TestEditorFeatures(UiTestCase):
+    def open(self, texts: tuple[str, ...] = ("文字內容",)) -> HistoryWindow:
+        for i, t in enumerate(texts):
+            save_capture_pair(Image.new("RGB", (500, 300), "white"), t, self.dir, custom_stem=f"cap{i}")
+        hw = HistoryWindow(self.root, self.cfg)
+        hw.win.update()
+        self.hw, self.c = hw, hw.editor_canvas
+        return hw
+
+    def at(self, ix: float, iy: float) -> tuple[float, float]:
+        h = self.hw
+        return (h._off_x + ix * h._disp_scale, h._off_y + iy * h._disp_scale)
+
+    def on_disk(self) -> list[str]:
+        cap = self.hw.captures[self.hw._selected_capture_idx]
+        return [i.text or i.kind for i in load_capture_layers(cap)[1].items]
+
+    def test_every_edit_persists_and_syncs_clipboard(self) -> None:
+        hw, c = self.open(), self.c
+        self.click(c, *self.at(100, 100))
+        self.click(c, *self.at(200, 100))
+        self.assertEqual(self.on_disk(), ["1", "2"])
+        self.assertEqual(len(self.images), 2)
+
+        x0 = hw._session.items[1].x
+        self.drag(c, self.at(200, 100), self.at(260, 160))
+        self.assertGreater(hw._session.items[1].x, x0 + 50)
+        x1 = hw._session.items[1].x
+        self.key(c, "Left", state=SHIFT)
+        self.assertAlmostEqual(hw._session.items[1].x, x1 - 10)
+
+        s0 = hw._session.items[1].scale
+        self.wheel(c, *self.at(hw._session.items[1].x, hw._session.items[1].y))
+        self.assertGreater(hw._session.items[1].scale, s0)
+
+        self.key(c, "Delete")
+        self.assertEqual(self.on_disk(), ["1"])
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["1", "2"])
+        hw._clear_all_layers()
+        self.assertEqual(self.on_disk(), [])
+        hw._undo_layer_edit()
+        self.assertEqual(self.on_disk(), ["1", "2"])
+        self.click(c, *self.at(100, 100), button=3)
+        self.assertEqual(self.on_disk(), ["2"])
+
+    def test_typing_number_in_editor(self) -> None:
+        self.open()
+        x, y = self.at(150, 150)
+        self.c.event_generate("<Motion>", x=int(x), y=int(y))
+        self.key(self.c, "8", "0", "8", "0", "Return")
+        self.assertEqual(self.on_disk(), ["8080"])
+
+    def test_bracket_keys_resize_pointed_layer(self) -> None:
+        hw = self.open()
+        self.click(self.c, *self.at(100, 100))
+        before = hw._session.items[0].scale
+        self.key(self.c, "bracketright")
+        self.assertGreater(hw._session.items[0].scale, before)
+        self.assertGreater(load_capture_layers(hw.captures[0])[1].items[0].scale, before)
+
+    def test_zoom_pan_and_shortcuts(self) -> None:
+        hw, c = self.open(), self.c
+        s0 = hw._disp_scale
+        self.wheel(c, *self.at(250, 150))
+        self.assertGreater(hw._disp_scale, s0)
+        self.key(c, "0", state=CTRL)
+        self.assertAlmostEqual(hw._disp_scale, s0)
+        self.key(c, "1", state=CTRL)
+        self.assertEqual(hw._disp_scale, 1.0)
+        self.key(c, "equal", state=CTRL)
+        self.assertGreater(hw._disp_scale, 1.0)
+        for _ in range(30):
+            hw._step_zoom(1)
+        self.assertEqual(hw._disp_scale, hw.MAX_ZOOM)
+        for _ in range(40):
+            hw._step_zoom(-1)
+        self.assertEqual(hw._disp_scale, hw.MIN_ZOOM)
+        hw._set_zoom_100()
+
+        self.drag(c, (200, 100), (230, 120), button=2)
+        self.assertEqual((hw._pan_x, hw._pan_y), (30, 20))
+        c.focus_force()
+        c.event_generate("<KeyPress-space>")
+        self.drag(c, (200, 100), (210, 100))
+        c.event_generate("<KeyRelease-space>")
+        self.assertEqual((hw._pan_x, hw._pan_y), (40, 20))
+        self.assertEqual(hw._session.items, [])  # 平移不應誤蓋序號
+
+    def test_rename_dialog(self) -> None:
+        hw = self.open(("a", "b"))
+        for name, ok in (("cap0", False), ("新檔名", True)):
+            hw._load_capture_into_editor([x.stem for x in hw.captures].index("cap1"))
+            self.key(self.c, "F2")
+            dlg = [w for w in hw.win.winfo_children() if isinstance(w, tk.Toplevel)][0]
+            entry = TestOverlayFeatures.find(dlg, tk.Entry)
+            entry.delete(0, "end")
+            entry.insert(0, name)
+            self.key(entry, "Return")
+            self.assertEqual(bool(dlg.winfo_exists()), not ok)
+            if not ok:
+                dlg.destroy()
+        self.assertEqual({x.stem for x in list_recent_captures(self.dir)}, {"cap0", "新檔名"})
+
+    def test_copy_and_save_text_buttons(self) -> None:
+        hw = self.open()
+        hw.text_box.insert("end", " 修改")
+        hw._save_edited_text()
+        hw._copy_selected_text()
+        self.assertEqual(hw.captures[0].txt_path.read_text(encoding="utf-8"), "文字內容 修改")
+        self.assertEqual(self.texts, ["文字內容 修改"])
+        self.assertTrue(hw._copy_selected_image())
+
+    def test_unsaved_text_survives_switching_capture_and_refresh(self) -> None:
+        hw = self.open(("甲", "乙"))
+        first = hw.captures[hw._selected_capture_idx]
+        original = first.text
+        hw.text_box.focus_force()
+        hw.win.update()
+        hw.text_box.insert("end", "已修改")
+        hw._on_card_click(1 - hw._selected_capture_idx)
+        hw.win.update()
+        self.assertEqual(first.txt_path.read_text(encoding="utf-8"), original + "已修改")
+
+        second = hw.captures[hw._selected_capture_idx]
+        other = second.text
+        hw.text_box.focus_force()
+        hw.win.update()
+        hw.text_box.insert("end", "也改了")
+        hw.refresh_list()
+        hw.win.update()
+        self.assertEqual(second.txt_path.read_text(encoding="utf-8"), other + "也改了")
+
+    def test_typing_number_not_lost_when_switching_capture(self) -> None:
+        hw = self.open(("甲", "乙"))
+        first = hw.captures[hw._selected_capture_idx]
+        x, y = self.at(150, 150)
+        self.c.event_generate("<Motion>", x=int(x), y=int(y))
+        self.key(self.c, "4", "2")
+        hw._on_card_click(1 - hw._selected_capture_idx)
+        self.assertEqual([i.text for i in load_capture_layers(first)[1].items], ["42"])
+
+    def test_quit_saves_unsaved_text(self) -> None:
+        from quick_num_snap.__main__ import QuickNumSnapApp
+
+        save_capture_pair(Image.new("RGB", (200, 120), "white"), "原文", self.dir, custom_stem="cap")
+        app = QuickNumSnapApp(self.cfg, mode="history")
+        app._open_editor_window()
+        hw = app._history_win
+        hw.win.update()
+        hw.text_box.insert("end", "補充")
+        app._quit_app()
+        app._cleanup()
+        self.assertEqual((self.dir / "cap.txt").read_text(encoding="utf-8"), "原文補充")
+
+
+if __name__ == "__main__":
+    unittest.main()
