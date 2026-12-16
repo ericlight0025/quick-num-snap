@@ -7,7 +7,7 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageTk
 
-from .annotator import ToolMode
+from .annotator import AnnotationItem, ToolMode, get_item_sprite
 
 PANEL = "#25252A"
 SURFACE = "#1E1E22"
@@ -121,3 +121,78 @@ def text_area(parent: tk.Misc, scale: float, *, undo: bool = False) -> tk.Text:
     box.pack(fill="both", expand=True)
     scrolling(box)
     return box
+
+
+class SpriteCache:
+    """重複使用同一倍率下縮放好的圖層圖片，拖曳時不必每次重新縮放並建立 Tk 圖片。
+
+    annotator 的圖層 sprite 本身有 lru_cache，同一個 sprite 物件會被重複取得。
+    倍率改變時整批清除，只保留目前倍率需要的圖片。
+    """
+
+    def __init__(self, limit: int = 256) -> None:
+        self._limit = limit
+        self._scale = 1.0
+        self._items: dict[tuple[int, int, int], tuple[Image.Image, ImageTk.PhotoImage]] = {}
+
+    def photo(self, sprite: Image.Image, scale: float) -> ImageTk.PhotoImage:
+        if scale != self._scale or len(self._items) >= self._limit:
+            self._items.clear()
+            self._scale = scale
+        if abs(scale - 1.0) > 0.005:
+            size = (max(1, round(sprite.width * scale)), max(1, round(sprite.height * scale)))
+        else:
+            size = sprite.size
+        key = (id(sprite), *size)
+        cached = self._items.get(key)
+        if cached is not None and cached[0] is sprite:
+            return cached[1]
+        shown = sprite if size == sprite.size else sprite.resize(size, Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(shown)
+        self._items[key] = (sprite, photo)
+        return photo
+
+
+def draw_layers(canvas: tk.Canvas, edit, origin: tuple[float, float], scale: float, cache: SpriteCache,
+                *, pad: int, outline: int, dash: tuple[int, int], tag: str,
+                view: tuple[int, int] | None = None) -> list[ImageTk.PhotoImage]:
+    """依繪製順序畫出所有圖層、選取／滑過外框與輸入中的數字。回傳畫面使用中的 Tk 圖片。"""
+    session = edit.session
+    ox, oy = origin
+    shown: list[ImageTk.PhotoImage] = []
+
+    def place(item: AnnotationItem, typing: bool) -> tuple[int, int, int, int] | None:
+        photo = cache.photo(get_item_sprite(item, hex_color=session.badge_color, active_typing=typing), scale)
+        cx, cy = int(round(ox + item.x * scale)), int(round(oy + item.y * scale))
+        hw, hh = photo.width() // 2, photo.height() // 2
+        if view and (cx + hw < -50 or cy + hh < -50 or cx - hw > view[0] + 50 or cy - hh > view[1] + 50):
+            return None
+        shown.append(photo)
+        canvas.create_image(cx, cy, image=photo, anchor="center", tags=tag)
+        return cx, cy, hw, hh
+
+    for idx in session.ordered_indices_for_render():
+        placed = place(session.items[idx], False)
+        if placed and idx in (edit.selected, edit.hover):
+            cx, cy, hw, hh = placed
+            canvas.create_rectangle(cx - hw - pad, cy - hh - pad, cx + hw + pad, cy + hh + pad,
+                                    outline="#FACC15" if idx == edit.selected else "#38BDF8",
+                                    width=outline, dash=dash, tags=tag)
+    preview = edit.typing_preview()
+    if preview is not None:
+        place(preview, True)
+    return shown
+
+
+def draw_live_stroke(canvas: tk.Canvas, points: list[tuple[float, float]], tool: ToolMode, width: int) -> None:
+    """畫出還沒放開滑鼠的筆畫預覽。points 為畫布座標。"""
+    canvas.delete("live_stroke")
+    if not points:
+        return
+    color, stipple = ("#FACC15", "gray50") if tool == "highlighter" else ("#EF4444", "")
+    if len(points) == 1:
+        (x, y), r = points[0], width / 2.0
+        canvas.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="", stipple=stipple, tags="live_stroke")
+    else:
+        canvas.create_line(*[v for pt in points for v in pt], fill=color, width=width, capstyle=tk.ROUND,
+                           joinstyle=tk.ROUND, stipple=stipple, tags="live_stroke")

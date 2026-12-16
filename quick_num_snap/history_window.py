@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import copy
+import json
 import math
 import os
 from pathlib import Path
@@ -10,14 +10,9 @@ from typing import Callable
 from PIL import Image, ImageTk
 
 from . import __version__, studio as ui
-from .annotator import (
-    AnnotationItem,
-    AnnotationSession,
-    ToolMode,
-    get_item_sprite,
-    stroke_width_for,
-)
+from .annotator import AnnotationSession, ToolMode, stroke_width_for
 from .config import AppConfig
+from .editing import STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .logging_utils import get_logger
 from .storage import (
     SavedCapture,
@@ -38,21 +33,18 @@ from .win32_bridge import (
 
 logger = get_logger("editor")
 
-_NUMPAD_MAP = {
-    "KP_0": "0",
-    "KP_1": "1",
-    "KP_2": "2",
-    "KP_3": "3",
-    "KP_4": "4",
-    "KP_5": "5",
-    "KP_6": "6",
-    "KP_7": "7",
-    "KP_8": "8",
-    "KP_9": "9",
-    "KP_Decimal": ".",
-    "KP_Subtract": "-",
-    "KP_Add": "+",
-    "KP_Divide": "/",
+# 每種有效修改存檔後顯示的訊息
+_SAVED_MESSAGES = {
+    "badge": "已新增序號並複製圖片",
+    "number": "已標上數字並同步剪貼簿",
+    "pen": "已新增紅筆標記並同步剪貼簿",
+    "highlighter": "已新增螢光筆標記並同步剪貼簿",
+    "move": "已移動圖層並更新剪貼簿",
+    "nudge": "已微調圖層位置並同步剪貼簿",
+    "resize": "已調整圖層大小並同步剪貼簿",
+    "delete": "已刪除標號並同步剪貼簿",
+    "clear": "已清空所有標號圖層",
+    "undo": "已復原圖層變更",
 }
 
 
@@ -79,9 +71,10 @@ class HistoryWindow:
         self._selected_capture_idx: int | None = None
 
         self._base_img: Image.Image | None = None
-        dpi_default_scale = round(config.default_scale * max(1.0, self._dpi_scale * 0.85), 2)
-        self._session = AnnotationSession(default_scale=dpi_default_scale, badge_color=config.badge_color)
-        self._undo_stack: list[list[dict]] = []
+        self._default_scale = round(config.default_scale * max(1.0, self._dpi_scale * 0.85), 2)
+        # 選取、拖曳、筆畫、數字輸入與復原紀錄，和擷圖浮窗共用同一套邏輯。
+        self._edit = AnnotationEditor(AnnotationSession(self._default_scale, config.badge_color))
+        self._saved_revision = self._edit.revision
 
         # 圖片縮放與平移狀態
         self._zoom_override: float | None = None
@@ -94,25 +87,13 @@ class HistoryWindow:
         self._off_x: float = 0.0
         self._off_y: float = 0.0
         self._scaled_base_tk: ImageTk.PhotoImage | None = None
+        self._base_view_img: Image.Image | None = None
+        self._base_view: tuple | None = None
         self._sprite_tks: list[ImageTk.PhotoImage] = []
+        self._sprite_cache = ui.SpriteCache()
 
-        # 圖層與工具互動狀態
-        self._tool_mode: ToolMode = "badge"
         self._tool_btns: dict[ToolMode, tk.Button] = {}
-        self._active_stroke_raw: list[tuple[float, float]] = []
-        self._active_stroke_preview: list[tuple[float, float]] = []
-
         self._mouse_canvas_pos: tuple[int, int] = (200, 150)
-        self._hover_layer_idx: int | None = None
-        self._selected_layer_idx: int | None = None
-        self._dragging_layer_idx: int | None = None
-        self._drag_moved: bool = False
-        self._drag_offset_img: tuple[float, float] = (0.0, 0.0)
-
-        # 畫布內直接敲多位數字
-        self._typing_text: str = ""
-        self._typing_img_pos: tuple[float, float] = (0.0, 0.0)
-        self._typing_anchor_canvas: tuple[int, int] = (0, 0)
 
         self._front_timer: str | None = None
         self._status_timer: str | None = None
@@ -125,6 +106,10 @@ class HistoryWindow:
         self._bind_window_shortcuts()
         self.refresh_list()
         self.bring_to_front()
+
+    @property
+    def _session(self) -> AnnotationSession:
+        return self._edit.session
 
     def _apply_default_large_geometry(self) -> None:
         # 視窗使用主螢幕扣掉工作列後的空間；擷圖座標及標記尺寸仍使用實體像素。
@@ -196,8 +181,8 @@ class HistoryWindow:
                     if new_text:
                         self.text_box.insert("1.0", new_text)
                     self._update_text_meta_label(new_text)
+                self._update_card(idx)
                 break
-        self._rebuild_listbox_labels_preserve_selection()
 
     def _build_ui(self) -> None:
         s = self.ui_scale
@@ -295,6 +280,7 @@ class HistoryWindow:
         self._cards_inner.bind("<MouseWheel>", self._on_cards_wheel)
         self._card_widgets: list[dict] = []
         self._thumb_cache: dict[tuple[str, float], tuple[ImageTk.PhotoImage, tuple[int, int]]] = {}
+        self._layer_count_cache: dict[str, tuple[int, int]] = {}
 
         # 將縮放與檔案資訊移到畫布下緣，避免和標註工具、複製按鈕爭用寬度。
         paned = tk.PanedWindow(self.win, orient="vertical", bg=ui.LINE, sashwidth=round(5 * s),
@@ -375,7 +361,7 @@ class HistoryWindow:
             if not rows:
                 box.insert("end", "  尚無標註")
                 box.itemconfigure(0, fg=ui.MUTED)
-        idx = self._selected_layer_idx
+        idx = self._edit.selected
         selected = (self._layer_indices.index(idx),) if idx in self._layer_indices else ()
         if box.curselection() != selected:
             box.selection_clear(0, "end")
@@ -391,7 +377,7 @@ class HistoryWindow:
         # 先記住原本的圖層，再結算可能新增一層的數字輸入。
         idx = self._layer_indices[selected[0]]
         self._set_tool_mode("badge")
-        self._selected_layer_idx = idx
+        self._edit.selected = idx
         self._redraw_editor_canvas()
         # Windows Tk 的 Listbox 在選取事件後仍會取得焦點。待該次事件處理完畢，
         # 再將方向鍵、Delete 與 Ctrl+Z 交回畫布。
@@ -491,7 +477,7 @@ class HistoryWindow:
                 return
 
             self.captures[idx] = updated
-            self._rebuild_listbox_labels_preserve_selection()
+            self._update_card(idx)
             self._update_file_meta_label(updated)
             dlg.destroy()
             self._flash_status(f"已重新命名為 {updated.png_path.name}", is_error=False)
@@ -525,10 +511,10 @@ class HistoryWindow:
         if not self.captures:
             self._selected_capture_idx = None
             self._base_img = None
-            self._session.clear_all()
+            self._edit.load(AnnotationSession(self._default_scale, self.config.badge_color), 0, 0)
+            self._saved_revision = self._edit.revision
             self._file_var.set("尚無擷圖")
             self._dimensions.set("")
-            self._selected_layer_idx = None
             self._update_text_meta_label("")
             self._redraw_editor_canvas()
             self.text_box.delete("1.0", "end")
@@ -600,20 +586,26 @@ class HistoryWindow:
         self._thumb_cache[key] = (tk_img, orig_size)
         return tk_img, orig_size
 
-    @staticmethod
-    def _count_layers(cap: SavedCapture) -> int:
+    def _cached_layer_count(self, cap: SavedCapture) -> int:
+        # 依圖層檔修改時間快取，重新整理清單時不必重讀每一份 JSON。
         from .storage import layers_json_path_for
-        import json as _json
 
-        p = layers_json_path_for(cap.png_path.parent, cap.stem)
-        if not p.exists():
-            return 0
+        path = layers_json_path_for(cap.png_path.parent, cap.stem)
         try:
-            data = _json.loads(p.read_text(encoding="utf-8"))
-            items = data.get("items") if isinstance(data, dict) else data
-            return len(items or [])
-        except Exception:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
             return 0
+        cached = self._layer_count_cache.get(str(cap.png_path))
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            items = data.get("items") if isinstance(data, dict) else data
+            count = len(items or [])
+        except Exception:
+            count = 0
+        self._layer_count_cache[str(cap.png_path)] = (mtime, count)
+        return count
 
     def _bind_card_events(self, widget: tk.Misc, idx: int) -> None:
         widget.bind("<Button-1>", lambda _e, i=idx: self._on_card_click(i))
@@ -623,6 +615,7 @@ class HistoryWindow:
         widget.bind("<MouseWheel>", self._on_cards_wheel)
 
     def _populate_listbox(self) -> None:
+        """重建整份卡片清單。只在清單內容或順序改變（重新整理）時使用，單張圖片的修改改用 _update_card。"""
         for child in self._cards_inner.winfo_children():
             child.destroy()
         self._card_widgets = []
@@ -646,116 +639,130 @@ class HistoryWindow:
                     side="left", fill="x", expand=True, padx=(int(8 * s), 0), pady=(int(2 * s), 0)
                 )
                 hdr.bind("<MouseWheel>", self._on_cards_wheel)
+            self._card_widgets.append(self._build_card(idx))
 
-            is_custom = not cap.stem.startswith("snap_")
-            title = cap.stem if is_custom else cap.created_at.strftime("%H:%M:%S")
-            if len(title) > 18:
-                title = title[:18] + "…"
-
-            thumb, orig_size = self._get_thumbnail(cap)
-            snippet = self.pick_readable_snippet(cap.text)
-            if not snippet:
-                dims = f"{orig_size[0]}×{orig_size[1]}" if orig_size[0] else ""
-                snippet = dims if not is_custom else f"{cap.created_at.strftime('%H:%M')}  ·  {dims}"
-            elif is_custom:
-                snippet = f"{cap.created_at.strftime('%H:%M')}  ·  {snippet}"
-            layer_count = self._count_layers(cap)
-
-            card = tk.Frame(self._cards_inner, bg=ui.PANEL, cursor="hand2")
-            card.pack(fill="x", padx=int(6 * s), pady=(0, int(2 * s)))
-
-            accent = tk.Frame(card, bg=ui.PANEL, width=int(3 * s))
-            accent.pack(side="left", fill="y")
-
-            body = tk.Frame(card, bg=ui.PANEL, padx=int(8 * s), pady=int(7 * s))
-            body.pack(side="left", fill="both", expand=True)
-
-            thumb_lbl = tk.Label(
-                body,
-                image=thumb if thumb is not None else "",
-                text="" if thumb is not None else "無預覽",
-                bg=ui.CANVAS,
-                fg="#475569",
-                bd=0,
-                highlightthickness=max(1, int(round(s))),
-                highlightbackground=ui.LINE,
-            )
-            thumb_lbl.pack(side="left")
-
-            info = tk.Frame(body, bg=ui.PANEL, padx=int(6 * s))
-            info.pack(side="left", fill="both", expand=True)
-
-            title_row = tk.Frame(info, bg=ui.PANEL)
-            title_row.pack(fill="x", pady=(int(4 * s), int(2 * s)))
-
-            title_lbl = tk.Label(
-                title_row,
-                text=title,
-                bg=ui.PANEL,
-                fg=ui.TEXT,
-                font=ui.font(s, 13, True),
-                anchor="w",
-            )
-            title_lbl.pack(side="left")
-
-            pill = None
-            if layer_count > 0:
-                pill = tk.Label(
-                    title_row,
-                    text=f" {layer_count} ",
-                    bg=ui.ACCENT,
-                    fg=ui.CANVAS,
-                    font=ui.font(s, 11, True),
-                )
-                pill.pack(side="right")
-
-            sub_lbl = tk.Label(
-                info,
-                text=snippet,
-                bg=ui.PANEL,
-                fg=ui.MUTED,
-                font=ui.font(s, 11),
-                anchor="w",
-            )
-            sub_lbl.pack(fill="x")
-
-            bg_widgets = [card, body, info, title_row, title_lbl, sub_lbl]
-            for w in bg_widgets + [accent, thumb_lbl] + ([pill] if pill else []):
-                self._bind_card_events(w, idx)
-
-            self._card_widgets.append({"card": card, "accent": accent, "bg": bg_widgets, "hover": False})
-
+        # 已不在清單上的圖片，釋放它們的縮圖與圖層數快取。
+        paths = {str(cap.png_path) for cap in self.captures}
+        for key in [k for k in self._thumb_cache if k[0] not in paths]:
+            del self._thumb_cache[key]
+        for key in [k for k in self._layer_count_cache if k not in paths]:
+            del self._layer_count_cache[key]
         self._refresh_card_styles()
 
+    def _build_card(self, idx: int) -> dict:
+        s = self.ui_scale
+        card = tk.Frame(self._cards_inner, bg=ui.PANEL, cursor="hand2")
+        card.pack(fill="x", padx=int(6 * s), pady=(0, int(2 * s)))
+
+        accent = tk.Frame(card, bg=ui.PANEL, width=int(3 * s))
+        accent.pack(side="left", fill="y")
+
+        body = tk.Frame(card, bg=ui.PANEL, padx=int(8 * s), pady=int(7 * s))
+        body.pack(side="left", fill="both", expand=True)
+
+        thumb_lbl = tk.Label(
+            body,
+            bg=ui.CANVAS,
+            fg="#475569",
+            bd=0,
+            highlightthickness=max(1, int(round(s))),
+            highlightbackground=ui.LINE,
+        )
+        thumb_lbl.pack(side="left")
+
+        info = tk.Frame(body, bg=ui.PANEL, padx=int(6 * s))
+        info.pack(side="left", fill="both", expand=True)
+
+        title_row = tk.Frame(info, bg=ui.PANEL)
+        title_row.pack(fill="x", pady=(int(4 * s), int(2 * s)))
+
+        title_lbl = tk.Label(title_row, bg=ui.PANEL, fg=ui.TEXT, font=ui.font(s, 13, True), anchor="w")
+        title_lbl.pack(side="left")
+
+        sub_lbl = tk.Label(info, bg=ui.PANEL, fg=ui.MUTED, font=ui.font(s, 11), anchor="w")
+        sub_lbl.pack(fill="x")
+
+        bg_widgets = [card, body, info, title_row, title_lbl, sub_lbl]
+        for w in bg_widgets + [accent, thumb_lbl]:
+            self._bind_card_events(w, idx)
+        entry = {"idx": idx, "card": card, "accent": accent, "bg": bg_widgets, "hover": False,
+                 "thumb": thumb_lbl, "title_row": title_row, "title": title_lbl, "sub": sub_lbl, "pill": None}
+        self._fill_card(entry)
+        return entry
+
+    def _fill_card(self, entry: dict, layer_count: int | None = None) -> None:
+        """依擷圖目前的檔名、縮圖、文字與圖層數更新卡片內容。"""
+        s = self.ui_scale
+        cap = self.captures[entry["idx"]]
+        is_custom = not cap.stem.startswith("snap_")
+        title = cap.stem if is_custom else cap.created_at.strftime("%H:%M:%S")
+        if len(title) > 18:
+            title = title[:18] + "…"
+
+        thumb, orig_size = self._get_thumbnail(cap)
+        snippet = self.pick_readable_snippet(cap.text)
+        if not snippet:
+            dims = f"{orig_size[0]}×{orig_size[1]}" if orig_size[0] else ""
+            snippet = dims if not is_custom else f"{cap.created_at.strftime('%H:%M')}  ·  {dims}"
+        elif is_custom:
+            snippet = f"{cap.created_at.strftime('%H:%M')}  ·  {snippet}"
+        if layer_count is None:
+            layer_count = self._cached_layer_count(cap)
+
+        entry["thumb"].configure(image=thumb if thumb is not None else "", text="" if thumb is not None else "無預覽")
+        entry["title"].configure(text=title)
+        entry["sub"].configure(text=snippet)
+
+        pill = entry["pill"]
+        if layer_count > 0 and pill is None:
+            pill = entry["pill"] = tk.Label(entry["title_row"], bg=ui.ACCENT, fg=ui.CANVAS, font=ui.font(s, 11, True))
+            pill.pack(side="right")
+            self._bind_card_events(pill, entry["idx"])
+        elif layer_count <= 0 and pill is not None:
+            pill.destroy()
+            pill = entry["pill"] = None
+        if pill is not None:
+            pill.configure(text=f" {layer_count} ")
+
+    def _update_card(self, idx: int | None, layer_count: int | None = None) -> None:
+        """只更新一張卡片，保留其他卡片、選取狀態與捲動位置。"""
+        if idx is not None and 0 <= idx < len(self._card_widgets):
+            self._fill_card(self._card_widgets[idx], layer_count)
+
+    def _style_card(self, idx: int | None) -> None:
+        if idx is None or not (0 <= idx < len(self._card_widgets)):
+            return
+        entry = self._card_widgets[idx]
+        if idx == self._selected_capture_idx:
+            bg, accent = ui.SELECT, ui.ACCENT
+        elif entry["hover"]:
+            bg, accent = ui.BUTTON, ui.BUTTON
+        else:
+            bg, accent = ui.PANEL, ui.PANEL
+        entry["accent"].configure(bg=accent)
+        for w in entry["bg"]:
+            w.configure(bg=bg)
+
     def _refresh_card_styles(self) -> None:
-        for idx, entry in enumerate(self._card_widgets):
-            selected = idx == self._selected_capture_idx
-            if selected:
-                bg, accent = ui.SELECT, ui.ACCENT
-            elif entry["hover"]:
-                bg, accent = ui.BUTTON, ui.BUTTON
-            else:
-                bg, accent = ui.PANEL, ui.PANEL
-            entry["accent"].configure(bg=accent)
-            for w in entry["bg"]:
-                w.configure(bg=bg)
+        for idx in range(len(self._card_widgets)):
+            self._style_card(idx)
 
     def _set_card_hover(self, idx: int, on: bool) -> None:
         if 0 <= idx < len(self._card_widgets):
             self._card_widgets[idx]["hover"] = on
-            self._refresh_card_styles()
+            self._style_card(idx)
 
     def flush_pending_edits(self) -> None:
-        """離開目前這張圖之前，先存下打到一半的數字與尚未儲存的文字修改。"""
-        if self._typing_text:
-            self._commit_typing_in_editor(sync_clipboard=False)
+        """離開目前這張圖之前，先存下打到一半的數字、未放開的拖曳與尚未儲存的文字修改。"""
+        self._edit.finish_gesture()
+        # 剪貼簿可能已放著新擷圖，結算舊圖時不覆寫。
+        self._apply(sync_clipboard=False)
         self._auto_save_text_quietly()
 
     def _on_card_click(self, idx: int) -> None:
         if idx != self._selected_capture_idx:
             self.flush_pending_edits()
             self._load_capture_into_editor(idx)
-        self._refresh_card_styles()
 
     def _on_card_double_click(self, idx: int) -> None:
         self._on_card_click(idx)
@@ -780,40 +787,29 @@ class HistoryWindow:
         elif bottom > cur_top + view_h:
             self._cards_canvas.yview_moveto(max(0.0, (bottom - view_h) / total_h))
 
-    def _rebuild_listbox_labels_preserve_selection(self) -> None:
-        self._populate_listbox()
-
     def _load_capture_into_editor(self, idx: int) -> None:
         if not (0 <= idx < len(self.captures)):
             return
-        self._typing_text = ""
         self._zoom_override = None
         self._pan_x = 0.0
         self._pan_y = 0.0
-        self._selected_capture_idx = idx
+        self._pan_drag_start = None
+        previous, self._selected_capture_idx = self._selected_capture_idx, idx
         cap = self.captures[idx]
-        if getattr(self, "_card_widgets", None):
-            self._refresh_card_styles()
+        self._style_card(previous)
+        self._style_card(idx)
 
         try:
             base_img, session = load_capture_layers(cap, default_badge_color=self.config.badge_color)
             if not session.items:
-                session.current_scale = round(self.config.default_scale * max(1.0, self._dpi_scale * 0.85), 2)
-            self._base_img = base_img
-            self._session = session
+                session.current_scale = self._default_scale
         except Exception as exc:
-            self._base_img = None
-            self._session.clear_all()
+            base_img, session = None, AnnotationSession(self._default_scale, self.config.badge_color)
             self._flash_status(f"載入失敗: {exc}", is_error=True)
-
-        self._active_stroke_raw.clear()
-        self._active_stroke_preview.clear()
-        self._drag_moved = False
-        self._pan_drag_start = None
-        self._undo_stack.clear()
-        self._hover_layer_idx = None
-        self._selected_layer_idx = len(self._session.items) - 1 if self._session.items else None
-        self._dragging_layer_idx = None
+        self._base_img = base_img
+        # 換圖時重設選取、進行中的操作與復原紀錄，避免不同圖片互相影響。
+        self._edit.load(session, *(base_img.size if base_img is not None else (0, 0)))
+        self._saved_revision = self._edit.revision
 
         self._update_file_meta_label(cap)
 
@@ -921,12 +917,12 @@ class HistoryWindow:
     def _redraw_editor_canvas(self) -> None:
         self._sync_layers()
         self.editor_canvas.delete("all")
-        self._sprite_tks.clear()
 
         cw = max(120, self.editor_canvas.winfo_width())
         ch = max(120, self.editor_canvas.winfo_height())
 
         if self._base_img is None:
+            self._sprite_tks = []
             self._zoom_btn.configure(text="適應")
             self.editor_canvas.create_text(
                 cw // 2, ch // 2 - 16, text="擷取第一張圖片", fill=ui.TEXT,
@@ -976,90 +972,39 @@ class HistoryWindow:
             src_y1 = min(orig_h, int(math.ceil((vis_cy1 - self._off_y) / s)))
 
             if src_x1 > src_x0 and src_y1 > src_y0:
-                sub_img = self._base_img.crop((src_x0, src_y0, src_x1, src_y1))
                 target_w = max(1, int(round((src_x1 - src_x0) * s)))
                 target_h = max(1, int(round((src_y1 - src_y0) * s)))
-                if (target_w, target_h) != sub_img.size:
-                    resample = Image.Resampling.NEAREST if s >= 2.5 else (
-                        Image.Resampling.BICUBIC if s > 1.0 else Image.Resampling.LANCZOS
-                    )
-                    sub_img = sub_img.resize((target_w, target_h), resample)
-                self._scaled_base_tk = ImageTk.PhotoImage(sub_img)
+                # 拖曳圖層或滑過時畫面範圍不變，沿用上次縮放好的底圖。
+                view = (s, src_x0, src_y0, src_x1, src_y1, target_w, target_h)
+                if self._base_view_img is not self._base_img or self._base_view != view:
+                    sub_img = self._base_img.crop((src_x0, src_y0, src_x1, src_y1))
+                    if (target_w, target_h) != sub_img.size:
+                        resample = Image.Resampling.NEAREST if s >= 2.5 else (
+                            Image.Resampling.BICUBIC if s > 1.0 else Image.Resampling.LANCZOS
+                        )
+                        sub_img = sub_img.resize((target_w, target_h), resample)
+                    self._scaled_base_tk = ImageTk.PhotoImage(sub_img)
+                    self._base_view_img, self._base_view = self._base_img, view
                 draw_x = int(round(self._off_x + src_x0 * s))
                 draw_y = int(round(self._off_y + src_y0 * s))
                 self.editor_canvas.create_image(draw_x, draw_y, image=self._scaled_base_tk, anchor="nw")
 
-        for idx in self._session.ordered_indices_for_render():
-            item = self._session.items[idx]
-            cx = int(round(self._off_x + item.x * s))
-            cy = int(round(self._off_y + item.y * s))
-
-            sprite = get_item_sprite(item, hex_color=self._session.badge_color, active_typing=False)
-            if abs(s - 1.0) > 0.005:
-                sw = max(1, int(round(sprite.width * s)))
-                sh = max(1, int(round(sprite.height * s)))
-                sprite_disp = sprite.resize((sw, sh), Image.Resampling.LANCZOS)
-            else:
-                sprite_disp = sprite
-
-            hw_sp = sprite_disp.width // 2
-            hh_sp = sprite_disp.height // 2
-            if (cx + hw_sp) < -50 or (cy + hh_sp) < -50 or (cx - hw_sp) > cw + 50 or (cy - hh_sp) > ch + 50:
-                continue
-
-            tk_sp = ImageTk.PhotoImage(sprite_disp)
-            self._sprite_tks.append(tk_sp)
-            self.editor_canvas.create_image(cx, cy, image=tk_sp, anchor="center")
-
-            if idx == self._selected_layer_idx or idx == self._hover_layer_idx:
-                hw = hw_sp + int(4 * self.ui_scale)
-                hh = hh_sp + int(4 * self.ui_scale)
-                color = "#FACC15" if idx == self._selected_layer_idx else "#38BDF8"
-                self.editor_canvas.create_rectangle(
-                    cx - hw,
-                    cy - hh,
-                    cx + hw,
-                    cy + hh,
-                    outline=color,
-                    width=max(2, int(round(1.5 * self.ui_scale))),
-                    dash=(4, 3),
-                )
-
-        if self._typing_text:
-            preview = AnnotationItem(
-                kind="number",
-                text=self._typing_text,
-                x=self._typing_img_pos[0],
-                y=self._typing_img_pos[1],
-                scale=self._session.current_scale,
-            )
-            sprite = get_item_sprite(preview, hex_color=self._session.badge_color, active_typing=True)
-            if abs(s - 1.0) > 0.005:
-                sw = max(1, int(round(sprite.width * s)))
-                sh = max(1, int(round(sprite.height * s)))
-                sprite = sprite.resize((sw, sh), Image.Resampling.LANCZOS)
-            tk_sp = ImageTk.PhotoImage(sprite)
-            self._sprite_tks.append(tk_sp)
-            cx = int(round(self._off_x + preview.x * s))
-            cy = int(round(self._off_y + preview.y * s))
-            self.editor_canvas.create_image(cx, cy, image=tk_sp, anchor="center")
+        self._sprite_tks = ui.draw_layers(
+            self.editor_canvas, self._edit, (self._off_x, self._off_y), s, self._sprite_cache,
+            pad=int(4 * self.ui_scale), outline=max(2, int(round(1.5 * self.ui_scale))), dash=(4, 3),
+            tag="layer", view=(cw, ch),
+        )
+        self._draw_live_stroke_in_editor()
 
     # ---------------- 工具模式、圖層拖曳、筆畫繪製、縮放、方向鍵微調 ----------------
     def _set_tool_mode(self, mode: ToolMode) -> None:
-        if self._typing_text:
-            self._commit_typing_in_editor()
-        if self._dragging_layer_idx is not None:
-            self._finish_layer_drag()
-        self._tool_mode = mode
-        self._active_stroke_raw.clear()  # 畫到一半切換工具：放棄未完成的筆畫
-        self._active_stroke_preview.clear()
-        self._hover_layer_idx = None
+        self._edit.set_tool(mode)
         self._refresh_tool_button_styles()
-        self._redraw_editor_canvas()
+        self._apply()
         self.editor_canvas.focus_set()
 
     def _refresh_tool_button_styles(self) -> None:
-        ui.select_tool(self._tool_btns, self._tool_mode)
+        ui.select_tool(self._tool_btns, self._edit.tool)
 
     def _invalidate_thumb_cache_for(self, png_path: Path) -> None:
         p_str = str(png_path)
@@ -1067,18 +1012,26 @@ class HistoryWindow:
         for k in stale_keys:
             self._thumb_cache.pop(k, None)
 
-    def _push_undo_snapshot(self) -> None:
-        self._undo_stack.append(copy.deepcopy(self._session.to_list()))
-        if len(self._undo_stack) > 50:
-            self._undo_stack.pop(0)
+    def _apply(self, *, sync_clipboard: bool = True) -> None:
+        """重畫畫布；共用編輯邏輯有新的有效修改時才存檔並同步剪貼簿，每個事件最多一次。"""
+        self._redraw_editor_canvas()
+        if self._edit.revision != self._saved_revision:
+            self._saved_revision = self._edit.revision
+            msg = _SAVED_MESSAGES.get(self._edit.last_change, "已更新圖層並同步剪貼簿")
+            self._persist_layers_and_sync_clipboard(msg, sync_clipboard=sync_clipboard)
 
     def _persist_layers_and_sync_clipboard(self, msg: str = "已更新圖層並同步剪貼簿", *, sync_clipboard: bool = True) -> None:
         if self._selected_capture_idx is None or self._base_img is None:
             return
         cap = self.captures[self._selected_capture_idx]
-        final_img = save_updated_capture_layers(cap, self._base_img, self._session)
+        try:
+            final_img = save_updated_capture_layers(cap, self._base_img, self._session)
+        except Exception as exc:  # 磁碟已滿、檔案被鎖或被外部改掉：畫面保留修改，明確告知未存檔
+            logger.exception("儲存圖層失敗 (%s)", cap.stem)
+            self._flash_status(f"圖層未能存檔：{exc}", is_error=True)
+            return
         self._invalidate_thumb_cache_for(cap.png_path)
-        self._rebuild_listbox_labels_preserve_selection()
+        self._update_card(self._selected_capture_idx, len(self._session.items))
         self._update_file_meta_label(cap)
         if not sync_clipboard:
             return
@@ -1090,44 +1043,22 @@ class HistoryWindow:
             self._flash_status("圖層已存檔，但剪貼簿忙碌未同步（請點「複製圖片」重試）", is_error=True)
 
     def _draw_live_stroke_in_editor(self) -> None:
-        self.editor_canvas.delete("live_stroke")
-        if not self._active_stroke_preview:
+        stroke = self._edit.stroke
+        if stroke is None:
+            self.editor_canvas.delete("live_stroke")
             return
         s = self._disp_scale
-        is_hl = self._tool_mode == "highlighter"
-        width_px = max(2, int(round(stroke_width_for(self._tool_mode, self._session.current_scale) * s)))
-        color = "#FACC15" if is_hl else "#EF4444"
-        stipple = "gray50" if is_hl else ""
-
-        pts = [(self._off_x + px * s, self._off_y + py * s) for (px, py) in self._active_stroke_preview]
-        if len(pts) == 1:
-            r = width_px / 2.0
-            x0, y0 = pts[0]
-            self.editor_canvas.create_oval(
-                x0 - r, y0 - r, x0 + r, y0 + r,
-                fill=color, outline="", stipple=stipple, tags="live_stroke",
-            )
-        else:
-            flat = [coord for pt in pts for coord in pt]
-            self.editor_canvas.create_line(
-                *flat,
-                fill=color,
-                width=width_px,
-                capstyle=tk.ROUND,
-                joinstyle=tk.ROUND,
-                stipple=stipple,
-                tags="live_stroke",
-            )
+        width = max(2, int(round(stroke_width_for(self._edit.tool, self._session.current_scale) * s)))
+        pts = [(self._off_x + x * s, self._off_y + y * s) for x, y in stroke.preview]
+        ui.draw_live_stroke(self.editor_canvas, pts, self._edit.tool, width)
 
     def _on_canvas_motion(self, event: tk.Event) -> None:
         self._mouse_canvas_pos = (event.x, event.y)
         if self._base_img is None or self._pan_drag_start is not None:
             return
 
-        if self._typing_text:
-            dist = math.hypot(event.x - self._typing_anchor_canvas[0], event.y - self._typing_anchor_canvas[1])
-            if dist > 26.0 * self.ui_scale:
-                self._commit_typing_in_editor()
+        if self._edit.typing_moved_away((event.x, event.y), 26.0 * self.ui_scale):
+            self._apply()
 
         if self._space_pan_held:
             self.editor_canvas.configure(cursor="hand2")
@@ -1135,9 +1066,9 @@ class HistoryWindow:
 
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
         if self._is_inside_image(ix, iy):
-            if self._tool_mode in ("pen", "highlighter"):
+            if self._edit.tool in STROKE_TOOLS:
                 hit = None
-                self.editor_canvas.configure(cursor="pencil" if self._tool_mode == "pen" else "tcross")
+                self.editor_canvas.configure(cursor="pencil" if self._edit.tool == "pen" else "tcross")
             else:
                 hit = self._session.hit_test(ix, iy)
                 self.editor_canvas.configure(cursor="fleur" if hit is not None else "tcross")
@@ -1145,8 +1076,8 @@ class HistoryWindow:
             hit = None
             self.editor_canvas.configure(cursor="arrow")
 
-        if hit != self._hover_layer_idx:
-            self._hover_layer_idx = hit
+        if hit != self._edit.hover:
+            self._edit.hover = hit
             self._redraw_editor_canvas()
 
     def _on_canvas_left_down(self, event: tk.Event) -> None:
@@ -1157,40 +1088,14 @@ class HistoryWindow:
             self._on_pan_start(event)
             return
 
-        if self._typing_text:
-            self._commit_typing_in_editor()
-
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
-        if not self._is_inside_image(ix, iy):
-            self._selected_layer_idx = None
-            self._redraw_editor_canvas()
-            return
-
-        if self._tool_mode in ("pen", "highlighter"):
-            self._selected_layer_idx = None
-            self._active_stroke_raw = [(ix, iy)]
-            self._active_stroke_preview = [(ix, iy)]
-            self._draw_live_stroke_in_editor()
-            return
-
-        hit_idx = self._session.hit_test(ix, iy)
-        if hit_idx is not None:
-            self._push_undo_snapshot()
-            item = self._session.items[hit_idx]
-            self._selected_layer_idx = hit_idx
-            self._dragging_layer_idx = hit_idx
-            self._drag_moved = False
-            self._drag_offset_img = (item.x - ix, item.y - iy)
-            self.editor_canvas.configure(cursor="fleur")
-            self._redraw_editor_canvas()
+        if self._is_inside_image(ix, iy):
+            self._edit.press(ix, iy)
+            if self._edit.tool == "badge":
+                self.editor_canvas.configure(cursor="fleur")
         else:
-            self._push_undo_snapshot()
-            self._session.add_badge(ix, iy)
-            self._selected_layer_idx = len(self._session.items) - 1
-            self._hover_layer_idx = self._selected_layer_idx
-            self.editor_canvas.configure(cursor="fleur")
-            self._redraw_editor_canvas()
-            self._persist_layers_and_sync_clipboard("已新增序號並複製圖片")
+            self._edit.press_outside()
+        self._apply()
 
     def _on_canvas_left_drag(self, event: tk.Event) -> None:
         self._mouse_canvas_pos = (event.x, event.y)
@@ -1199,109 +1104,52 @@ class HistoryWindow:
             return
         if self._base_img is None:
             return
-
-        if self._active_stroke_raw and self._tool_mode in ("pen", "highlighter"):
-            ix, iy = self._canvas_to_image_coords(event.x, event.y)
-            ix = max(0.0, min(float(self._base_img.width), ix))
-            iy = max(0.0, min(float(self._base_img.height), iy))
-            shift_held = (int(event.state) & 0x0001) != 0
-            sx0, sy0 = self._active_stroke_raw[0]
-            if shift_held:
-                if abs(ix - sx0) >= abs(iy - sy0):
-                    iy = sy0
-                else:
-                    ix = sx0
-                self._active_stroke_preview = [(sx0, sy0), (ix, iy)]
+        _, shift = key_modifiers(event.state)
+        if self._edit.drag_to(*self._canvas_to_image_coords(event.x, event.y), shift):
+            if self._edit.stroke is not None:
+                self._draw_live_stroke_in_editor()  # 畫筆畫時只更新預覽線
             else:
-                lx, ly = self._active_stroke_raw[-1]
-                if (ix - lx) ** 2 + (iy - ly) ** 2 >= 2.25:
-                    self._active_stroke_raw.append((ix, iy))
-                self._active_stroke_preview = list(self._active_stroke_raw)
-            self._draw_live_stroke_in_editor()
-            return
-
-        if self._dragging_layer_idx is None:
-            return
-        ix, iy = self._canvas_to_image_coords(event.x, event.y)
-        nx = max(0.0, min(float(self._base_img.width), ix + self._drag_offset_img[0]))
-        ny = max(0.0, min(float(self._base_img.height), iy + self._drag_offset_img[1]))
-        if 0 <= self._dragging_layer_idx < len(self._session.items):
-            item = self._session.items[self._dragging_layer_idx]
-            if abs(item.x - nx) > 0.3 or abs(item.y - ny) > 0.3:
-                self._drag_moved = True
-            item.move_to(nx, ny)
-            self._redraw_editor_canvas()
+                self._redraw_editor_canvas()
 
     def _on_canvas_left_up(self, event: tk.Event) -> None:
         if self._pan_drag_start is not None:
             self._on_pan_end(event)
             return
-        if self._active_stroke_raw and self._tool_mode in ("pen", "highlighter"):
-            pts = list(self._active_stroke_preview or self._active_stroke_raw)
-            self._active_stroke_raw.clear()
-            self._active_stroke_preview.clear()
-            self.editor_canvas.delete("live_stroke")
-            self._push_undo_snapshot()
-            added = self._session.add_stroke(self._tool_mode, pts)
-            if added is not None:
-                self._selected_layer_idx = len(self._session.items) - 1
-            self._redraw_editor_canvas()
-            tool_name = "螢光筆" if self._tool_mode == "highlighter" else "紅筆"
-            self._persist_layers_and_sync_clipboard(f"已新增{tool_name}標記並同步剪貼簿")
-            return
-        self._finish_layer_drag()
-
-    def _finish_layer_drag(self) -> None:
-        if self._dragging_layer_idx is not None:
-            moved = self._drag_moved
-            self._dragging_layer_idx = None
-            self._drag_moved = False
-            if moved:
-                self._persist_layers_and_sync_clipboard("已移動圖層並更新剪貼簿")
-            elif self._undo_stack:
-                self._undo_stack.pop()
+        # 存檔與否只看放開時圖層是否真的和按下時不同，不受縮放倍率或移動速度影響。
+        self._edit.release()
+        self._apply()
 
     def _on_canvas_right_down(self, event: tk.Event) -> None:
         self.editor_canvas.focus_set()
         if self._base_img is None:
             return
-        if self._typing_text:
-            self._typing_text = ""
+        if self._edit.cancel_typing():
             self._redraw_editor_canvas()
             return
-
-        ix, iy = self._canvas_to_image_coords(event.x, event.y)
-        hit_idx = self._session.hit_test(ix, iy)
+        hit_idx = self._session.hit_test(*self._canvas_to_image_coords(event.x, event.y))
         if hit_idx is not None:
-            self._push_undo_snapshot()
-            self._session.remove_at(hit_idx)
-            self._selected_layer_idx = len(self._session.items) - 1 if self._session.items else None
-            self._hover_layer_idx = None
-            self._redraw_editor_canvas()
-            self._persist_layers_and_sync_clipboard("已刪除標號並同步剪貼簿")
+            self._edit.delete(hit_idx)
+            self._apply()
 
     def _on_canvas_wheel(self, event: tk.Event) -> None:
         if self._base_img is None:
             return
-        ctrl_held = (int(event.state) & 0x0004) != 0
-        shift_held = (int(event.state) & 0x0001) != 0
+        ctrl_held, shift_held = key_modifiers(event.state)
         steps = 1 if event.delta > 0 else -1
 
         # Shift + 滾輪：快速調整目前畫筆／螢光筆／標號預設粗細
         if shift_held and not ctrl_held:
-            new_sc = self._session.adjust_scale(steps, target_index=None)
+            new_sc = self._edit.resize(None, steps)
             self._flash_status(f"畫筆／標號尺寸：{int(round(new_sc * 100))}%", is_error=False)
             return
 
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
-        hit_idx = None if (ctrl_held or self._typing_text) else self._session.hit_test(ix, iy)
+        hit_idx = None if (ctrl_held or self._edit.typing) else self._session.hit_test(ix, iy)
 
         # 滑鼠指在既有標號或筆畫上轉滾輪 -> 調整該圖層粗細大小；指在空白處轉滾輪 -> 放大縮小整張圖片！
         if hit_idx is not None:
-            self._push_undo_snapshot()
-            self._session.adjust_scale(steps, target_index=hit_idx)
-            self._redraw_editor_canvas()
-            self._persist_layers_and_sync_clipboard("已調整圖層大小並同步剪貼簿")
+            self._edit.resize(hit_idx, steps)
+            self._apply()
             return
 
         self._step_zoom(steps, anchor_canvas=(event.x, event.y))
@@ -1310,163 +1158,65 @@ class HistoryWindow:
         if self._base_img is None:
             return None
         keysym = event.keysym
-        ctrl_held = (int(event.state) & 0x0004) != 0
-        shift_held = (int(event.state) & 0x0001) != 0
+        ctrl_held, _ = key_modifiers(event.state)
+        typing = self._edit.typing is not None
 
         if keysym == "F2" or (ctrl_held and keysym.lower() == "r"):
             self._prompt_rename()
             return "break"
-
-        if ctrl_held and keysym.lower() == "z":
-            self._undo_layer_edit()
-            return "break"
-
         if ctrl_held and keysym.lower() == "c":
             self._copy_selected_image()
             return "break"
-
-        if keysym == "space" and not self._typing_text:
+        if keysym == "space" and not typing:
             self._space_pan_held = True
             self.editor_canvas.configure(cursor="hand2")
             return "break"
-
-        if keysym in ("Return", "KP_Enter", "space", "Tab"):
-            if self._typing_text:
-                self._commit_typing_in_editor()
-            elif keysym in ("Return", "KP_Enter"):
+        if keysym in ("Return", "KP_Enter"):
+            if typing:
+                self._edit.commit_typing()
+                self._apply()
+            else:
                 self._copy_selected_image()
             return "break"
-
-        if keysym == "Escape":
-            if self._typing_text:
-                self._typing_text = ""
-                self._redraw_editor_canvas()
-                return "break"
-
-        if not self._typing_text and not ctrl_held:
-            low_k = keysym.lower()
-            if low_k in ("b", "v"):
-                self._set_tool_mode("badge")
-                return "break"
-            if low_k in ("p", "r"):
-                self._set_tool_mode("pen")
-                return "break"
-            if low_k in ("h", "m"):
-                self._set_tool_mode("highlighter")
-                return "break"
-            # Tk 8.6 回報 bracketleft／bracketright，Tk 9 直接回報 [ ]
-            if keysym in ("bracketleft", "bracketright", "[", "]"):
-                steps = 1 if keysym in ("bracketright", "]") else -1
-                hit_idx = self._session.hit_test(*self._canvas_to_image_coords(*self._mouse_canvas_pos))
-                if hit_idx is not None:
-                    self._push_undo_snapshot()
-                    self._session.adjust_scale(steps, target_index=hit_idx)
-                    self._redraw_editor_canvas()
-                    self._persist_layers_and_sync_clipboard("已調整圖層大小並同步剪貼簿")
-                else:
-                    sc = self._session.adjust_scale(steps)
-                    self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
-                return "break"
-
-        if not self._typing_text and self._selected_layer_idx is not None:
-            if keysym in ("Left", "Right", "Up", "Down"):
-                step = 10.0 if shift_held else 1.0
-                dx = -step if keysym == "Left" else (step if keysym == "Right" else 0.0)
-                dy = -step if keysym == "Up" else (step if keysym == "Down" else 0.0)
-                self._push_undo_snapshot()
-                if self._session.nudge_at(self._selected_layer_idx, dx, dy, self._base_img.width, self._base_img.height):
-                    self._redraw_editor_canvas()
-                    self._persist_layers_and_sync_clipboard("已微調圖層位置並同步剪貼簿")
-                return "break"
-            if keysym == "Delete":
-                self._push_undo_snapshot()
-                self._session.remove_at(self._selected_layer_idx)
-                self._selected_layer_idx = len(self._session.items) - 1 if self._session.items else None
-                self._redraw_editor_canvas()
-                self._persist_layers_and_sync_clipboard("已刪除標號並同步剪貼簿")
-                return "break"
-
-        if keysym == "BackSpace":
-            if self._typing_text:
-                self._typing_text = self._typing_text[:-1]
-                self._redraw_editor_canvas()
-            else:
-                self._undo_layer_edit()
+        if keysym == "Escape" and self._edit.cancel_typing():
+            self._redraw_editor_canvas()
             return "break"
 
-        ch = _NUMPAD_MAP.get(keysym) or (event.char if event.char and len(event.char) == 1 else "")
-        if not ch or ctrl_held:
+        w, h = self._base_img.size
+        ix, iy = self._canvas_to_image_coords(*self._mouse_canvas_pos)
+        typing_at = (max(16.0, min(float(w - 16), ix)), max(16.0, min(float(h - 16), iy)))
+        action = self._edit.handle_key(keysym, event.char, event.state, (ix, iy), typing_at, self._mouse_canvas_pos)
+        if action == "tool":
+            self._refresh_tool_button_styles()
+        elif action == "default_scale":
+            self._flash_status(f"畫筆／標號尺寸：{int(round(self._session.current_scale * 100))}%")
+        elif not action and keysym == "BackSpace":
+            self._edit.undo()  # 沒有輸入中時，Backspace 等同復原
+            action = "undo"
+        elif not action and keysym == "Tab":
+            return "break"
+        if not action:
             return None
-
-        if not self._typing_text:
-            if ch in AnnotationSession.ALLOWED_START_CHARS:
-                ix, iy = self._canvas_to_image_coords(*self._mouse_canvas_pos)
-                ix = max(16.0, min(float(self._base_img.width - 16), ix))
-                iy = max(16.0, min(float(self._base_img.height - 16), iy))
-                self._typing_img_pos = (ix, iy)
-                self._typing_anchor_canvas = self._mouse_canvas_pos
-                self._typing_text = ch
-                self._redraw_editor_canvas()
-                return "break"
-        else:
-            if ch in AnnotationSession.ALLOWED_BODY_CHARS and len(self._typing_text) < 24:
-                self._typing_text += ch
-                self._redraw_editor_canvas()
-                return "break"
-
-        return None
-
-    def _commit_typing_in_editor(self, *, sync_clipboard: bool = True) -> None:
-        if not self._typing_text or self._base_img is None:
-            return
-        txt_val = self._typing_text
-        ix, iy = self._typing_img_pos
-        self._typing_text = ""
-        self._push_undo_snapshot()
-        added = self._session.add_number_label(txt_val, ix, iy)
-        if added is not None:
-            self._selected_layer_idx = len(self._session.items) - 1
-        self._redraw_editor_canvas()
-        self._persist_layers_and_sync_clipboard("已標上數字並同步剪貼簿", sync_clipboard=sync_clipboard)
+        self._apply()
+        return "break"
 
     def _undo_layer_edit(self) -> None:
-        if self._active_stroke_raw:
-            self._active_stroke_raw.clear()
-            self._active_stroke_preview.clear()
-            self.editor_canvas.delete("live_stroke")
-            return
-        self._dragging_layer_idx = None
-        self._drag_moved = False
-        self._hover_layer_idx = None
-        if self._typing_text:
-            self._typing_text = ""
-            self._redraw_editor_canvas()
-            return
-        if self._undo_stack:
-            prev_state = self._undo_stack.pop()
-            self._session.load_list(prev_state)
-            self._selected_layer_idx = len(self._session.items) - 1 if self._session.items else None
-            self._redraw_editor_canvas()
-            self._persist_layers_and_sync_clipboard("已復原圖層變更")
+        self._edit.undo()
+        self._apply()
         self.editor_canvas.focus_set()
 
     def _clear_all_layers(self) -> None:
-        if not self._session.items:
-            return
-        self._push_undo_snapshot()
-        self._session.clear_all()
-        self._selected_layer_idx = None
-        self._hover_layer_idx = None
-        self._redraw_editor_canvas()
-        self._persist_layers_and_sync_clipboard("已清空所有標號圖層")
+        self._edit.clear()
+        self._apply()
         self.editor_canvas.focus_set()
 
     # ---------------- 複製圖片 / 文字 / 開資料夾 / 觸發新擷圖 ----------------
     def _copy_selected_image(self) -> bool:
         if self._selected_capture_idx is None:
             return False
-        if self._typing_text:
-            self._commit_typing_in_editor()
+        if self._edit.typing is not None:
+            self._edit.commit_typing()
+            self._apply(sync_clipboard=False)  # 下面會再複製一次，不必重複寫入剪貼簿
         cap = self.captures[self._selected_capture_idx]
         try:
             if self._base_img is not None:
@@ -1505,7 +1255,7 @@ class HistoryWindow:
             update_capture_text(cap.txt_path, new_txt)
             cap.text = new_txt
             self._update_text_meta_label(new_txt)
-            self._rebuild_listbox_labels_preserve_selection()
+            self._update_card(self._selected_capture_idx)
 
     def _save_edited_text(self) -> None:
         if self._selected_capture_idx is None:
@@ -1515,7 +1265,7 @@ class HistoryWindow:
         update_capture_text(cap.txt_path, new_txt)
         cap.text = new_txt
         self._update_text_meta_label(new_txt)
-        self._rebuild_listbox_labels_preserve_selection()
+        self._update_card(self._selected_capture_idx)
         self._flash_status("已儲存文字修改", is_error=False)
 
     def _open_folder(self) -> None:
