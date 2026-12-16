@@ -17,7 +17,14 @@ from .annotator import AnnotationItem, AnnotationSession, ToolMode
 
 UNDO_LIMIT = 50
 STROKE_TOOLS = ("pen", "highlighter")
+# 拖曳兩點即完成的工具：矩形框、圓形框、箭頭、馬賽克，以及裁切範圍。
+SHAPE_TOOLS = ("rect", "ellipse", "arrow", "mosaic", "crop")
+# 按住拖曳一定是畫新東西（不會抓起既有圖層）的工具
+DRAW_TOOLS = STROKE_TOOLS + SHAPE_TOOLS
 MAX_TYPING_LEN = 24
+MAX_TEXT_LEN = 200
+MIN_SHAPE_SIZE = 4.0
+MIN_CROP_SIZE = 8.0
 
 _NUMPAD = {
     "KP_0": "0", "KP_1": "1", "KP_2": "2", "KP_3": "3", "KP_4": "4",
@@ -26,6 +33,10 @@ _NUMPAD = {
 }
 _TOOL_KEYS: dict[str, ToolMode] = {
     "b": "badge", "v": "badge", "p": "pen", "r": "pen", "h": "highlighter", "m": "highlighter",
+}
+# 只在編輯視窗啟用的進階工具快捷鍵（擷圖畫面維持精簡）。字母避開既有的 B V P R H M 與 Ctrl 組合鍵。
+EXTRA_TOOL_KEYS: dict[str, ToolMode] = {
+    "u": "rect", "o": "ellipse", "a": "arrow", "t": "text", "x": "mosaic", "c": "crop",
 }
 _ARROWS = {"Left": (-1.0, 0.0), "Right": (1.0, 0.0), "Up": (0.0, -1.0), "Down": (0.0, 1.0)}
 
@@ -57,6 +68,14 @@ class StrokeState:
 
 
 @dataclass
+class ShapeState:
+    """拖曳中的圖形或裁切範圍。end 已套用 Shift 限制（正方形、正圓或 45 度箭頭）。"""
+
+    start: tuple[float, float]
+    end: tuple[float, float]
+
+
+@dataclass
 class DragState:
     index: int
     offset: tuple[float, float]
@@ -77,10 +96,18 @@ class AnnotationEditor:
     last_change 記錄最後一次修改的種類，呼叫端據此決定是否存檔及顯示的訊息。
     """
 
-    def __init__(self, session: AnnotationSession, width: float = 0.0, height: float = 0.0) -> None:
+    def __init__(
+        self,
+        session: AnnotationSession,
+        width: float = 0.0,
+        height: float = 0.0,
+        *,
+        extra_tools: bool = False,
+    ) -> None:
         self.tool: ToolMode = "badge"
         self.revision = 0
         self.last_change = ""
+        self.tool_keys: dict[str, ToolMode] = {**_TOOL_KEYS, **(EXTRA_TOOL_KEYS if extra_tools else {})}
         self.load(session, width, height)
 
     def load(self, session: AnnotationSession, width: float, height: float) -> None:
@@ -90,8 +117,11 @@ class AnnotationEditor:
         self.selected: int | None = len(session.items) - 1 if session.items else None
         self.hover: int | None = None
         self.stroke: StrokeState | None = None
+        self.shape: ShapeState | None = None
         self.drag: DragState | None = None
         self.typing: NumberInput | None = None
+        # 文字工具點在空白處時記下位置，由視窗開輸入框，輸入完呼叫 add_text。
+        self.text_request: tuple[float, float] | None = None
         self._undo: deque[list[dict]] = deque(maxlen=UNDO_LIMIT)
 
     @property
@@ -119,15 +149,25 @@ class AnnotationEditor:
     def press(self, x: float, y: float) -> None:
         """在圖片範圍內按下左鍵：開始筆畫、選取並準備拖曳既有圖層，或新增序號。"""
         self.finish_gesture()
+        self.text_request = None
         if self.tool in STROKE_TOOLS:
             self.selected = None
             self.stroke = StrokeState([(x, y)], [(x, y)])
+            return
+        if self.tool in SHAPE_TOOLS:
+            self.selected = None
+            start = self._clamp(x, y)
+            self.shape = ShapeState(start, start)
             return
         hit = self.session.hit_test(x, y)
         if hit is not None:
             item = self.session.items[hit]
             self.selected = hit
             self.drag = DragState(hit, (item.x - x, item.y - y), self.session.to_list())
+            return
+        if self.tool == "text":
+            self.selected = None
+            self.text_request = (x, y)
             return
         before = self.session.to_list()
         self.session.add_badge(x, y)
@@ -141,6 +181,9 @@ class AnnotationEditor:
 
     def drag_to(self, x: float, y: float, shift: bool = False) -> bool:
         """滑鼠按住移動。回傳畫面是否需要更新。"""
+        if self.shape is not None:
+            self.shape.end = self._constrain(self.shape.start, self._clamp(x, y), shift)
+            return True
         if self.stroke is not None:
             x, y = self._clamp(x, y)
             pts = self.stroke.points
@@ -163,11 +206,69 @@ class AnnotationEditor:
             return True
         return False
 
+    def _constrain(self, start: tuple[float, float], end: tuple[float, float], shift: bool) -> tuple[float, float]:
+        if not shift:
+            return end
+        sx, sy = start
+        dx, dy = end[0] - sx, end[1] - sy
+        if self.tool == "arrow":  # 每 45 度一格
+            angle = round(math.atan2(dy, dx) / (math.pi / 4)) * (math.pi / 4)
+            length = math.hypot(dx, dy)
+            return self._clamp(sx + math.cos(angle) * length, sy + math.sin(angle) * length)
+        side = min(abs(dx), abs(dy))  # 正方形／正圓，取較短邊才不會超出圖片
+        return sx + math.copysign(side, dx or 1.0), sy + math.copysign(side, dy or 1.0)
+
     def release(self) -> None:
-        if self.stroke is not None:
+        if self.shape is not None:
+            self._finish_shape()
+        elif self.stroke is not None:
             self._finish_stroke()
         else:
             self._end_drag()
+
+    def _finish_shape(self) -> None:
+        shape, self.shape = self.shape, None
+        if shape is None or self.tool not in SHAPE_TOOLS:
+            return
+        (ax, ay), (bx, by) = shape.start, shape.end
+        before = self.session.to_list()
+        if self.tool == "crop":
+            # 只點一下（沒拉出範圍）代表取消裁切，恢復完整圖片。
+            if abs(bx - ax) < MIN_CROP_SIZE or abs(by - ay) < MIN_CROP_SIZE:
+                self.session.set_crop(None, self.width, self.height)
+            else:
+                self.session.set_crop((ax, ay, bx, by), self.width, self.height)
+            self._commit(before, "crop")
+            return
+        if self.tool == "arrow":
+            too_small = math.hypot(bx - ax, by - ay) < MIN_SHAPE_SIZE * 2
+        else:
+            too_small = abs(bx - ax) < MIN_SHAPE_SIZE or abs(by - ay) < MIN_SHAPE_SIZE
+        if too_small:
+            return
+        if self.session.add_shape(self.tool, shape.start, shape.end) is not None:  # type: ignore[arg-type]
+            self._select_last()
+        self._commit(before, self.tool)
+
+    def add_text(self, text: str, x: float, y: float) -> bool:
+        """新增文字方塊（文字由視窗的輸入框取得，可輸入中文）。"""
+        self.text_request = None
+        before = self.session.to_list()
+        if self.session.add_text(text[:MAX_TEXT_LEN], *self._clamp(x, y)) is not None:
+            self._select_last()
+        return self._commit(before, "text")
+
+    def set_text(self, index: int, text: str) -> bool:
+        """修改既有文字方塊；清空文字等同刪除該圖層。"""
+        if not (0 <= index < len(self.session.items)) or self.session.items[index].kind != "text":
+            return False
+        cleaned = " ".join(str(text).split())[:MAX_TEXT_LEN]
+        if not cleaned:
+            return self.delete(index)
+        before = self.session.to_list()
+        self.session.items[index].text = cleaned
+        self.selected = index
+        return self._commit(before, "text")
 
     def _finish_stroke(self) -> None:
         stroke, self.stroke = self.stroke, None
@@ -189,19 +290,23 @@ class AnnotationEditor:
         self._end_drag()
         if self.stroke is not None:
             self._finish_stroke()
+        if self.shape is not None:
+            self._finish_shape()
 
     # ---------------- 工具與編輯指令 ----------------
     def set_tool(self, mode: ToolMode) -> None:
         self.commit_typing()
         self._end_drag()
-        self.stroke = None  # 畫到一半切換工具：放棄未完成的筆畫
+        self.stroke = None  # 畫到一半切換工具：放棄未完成的筆畫或圖形
+        self.shape = None
+        self.text_request = None
         self.tool = mode
         self.hover = None
 
     def undo(self) -> None:
         """進行中的操作優先取消；否則還原上一筆有效修改。"""
-        if self.stroke is not None:
-            self.stroke = None
+        if self.stroke is not None or self.shape is not None:
+            self.stroke = self.shape = None
             return
         if self.typing is not None:
             self.typing = None
@@ -330,7 +435,7 @@ class AnnotationEditor:
             self.undo()
             return "undo"
         if self.typing is None and not ctrl:
-            tool = _TOOL_KEYS.get(keysym.lower())
+            tool = self.tool_keys.get(keysym.lower())
             if tool is not None:
                 self.set_tool(tool)
                 return "tool"

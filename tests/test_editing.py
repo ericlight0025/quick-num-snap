@@ -10,7 +10,7 @@ import unittest
 from PIL import Image
 
 from quick_num_snap.annotator import AnnotationSession
-from quick_num_snap.editing import UNDO_LIMIT, AnnotationEditor, bracket_steps, typed_char
+from quick_num_snap.editing import EXTRA_TOOL_KEYS, UNDO_LIMIT, AnnotationEditor, bracket_steps, typed_char
 from quick_num_snap.storage import (
     layers_json_path_for,
     list_recent_captures,
@@ -335,6 +335,212 @@ class TestLegacyLayerFiles(unittest.TestCase):
             self.assertEqual(data["items"][1], {"kind": "number", "text": "88", "x": 60.0, "y": 40.0,
                                                 "scale": 1.0, "badge_num": None})
             self.assertEqual(len(load_capture_layers(cap)[1].items), 4)
+
+
+class TestAnnotationTools(unittest.TestCase):
+    """矩形框、圓形框、箭頭、文字方塊、馬賽克與裁切（編輯視窗專用工具）的共用邏輯。"""
+
+    def drag(self, ed: AnnotationEditor, a, b, shift: bool = False) -> None:
+        ed.press(*a)
+        ed.drag_to(*b, shift=shift)
+        ed.release()
+
+    def test_overlay_editor_keeps_only_basic_tool_keys(self) -> None:
+        basic = new_editor()
+        for key in ("u", "o", "a", "t", "x", "c"):
+            self.assertEqual(basic.handle_key(key, key, 0, (0, 0), (0, 0), (0, 0)), "")
+        self.assertEqual(basic.tool, "badge")
+        full = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
+        for key, tool in EXTRA_TOOL_KEYS.items():
+            self.assertEqual(full.handle_key(key.upper(), key.upper(), 0, (0, 0), (0, 0), (0, 0)), "tool")
+            self.assertEqual(full.tool, tool)
+        # 既有快捷鍵沒有被新工具搶走
+        self.assertFalse(set(EXTRA_TOOL_KEYS) & set("bvprhm"))
+        full.handle_key("c", "c", CTRL, (0, 0), (0, 0), (0, 0))
+        self.assertEqual(full.tool, "crop")
+
+    def test_shapes_create_move_hit_resize_and_undo(self) -> None:
+        ed = new_editor()
+        for tool, a, b in (("rect", (100, 50), (200, 150)), ("ellipse", (300, 50), (400, 150)),
+                           ("arrow", (50, 250), (250, 200))):
+            ed.set_tool(tool)
+            rev = ed.revision
+            self.drag(ed, a, b)
+            self.assertEqual((ed.revision, ed.last_change), (rev + 1, tool))
+        kinds = [i.kind for i in ed.session.items]
+        self.assertEqual(kinds, ["rect", "ellipse", "arrow"])
+        s = ed.session
+        self.assertEqual(s.hit_test(100, 100), 0)  # 矩形邊框
+        self.assertIsNone(s.hit_test(150, 100))  # 中空內部不算點到
+        self.assertEqual(s.hit_test(350, 50), 1)  # 圓形上緣
+        self.assertIsNone(s.hit_test(350, 100))
+        self.assertEqual(s.hit_test(150, 225), 2)  # 箭頭線段中點
+        # 以序號工具拖曳移動圖形，端點一起平移；一次拖曳一筆紀錄
+        ed.set_tool("badge")
+        undo_before = ed.undo_count
+        self.drag(ed, (100, 100), (130, 110))
+        self.assertEqual(s.items[0].points, [(130.0, 60.0), (230.0, 160.0)])
+        self.assertEqual(ed.undo_count, undo_before + 1)
+        scale = s.items[2].scale
+        ed.resize(2, 1)
+        self.assertGreater(s.items[2].scale, scale)
+        ed.undo()
+        ed.undo()
+        self.assertEqual(s.items[0].points, [(100.0, 50.0), (200.0, 150.0)])
+
+    def test_shift_and_tiny_drags(self) -> None:
+        ed = new_editor()
+        ed.set_tool("rect")
+        self.drag(ed, (100, 100), (160, 130), shift=True)
+        (ax, ay), (bx, by) = ed.session.items[0].points
+        self.assertEqual((bx - ax, by - ay), (30.0, 30.0))
+        ed.set_tool("arrow")
+        self.drag(ed, (100, 100), (200, 108), shift=True)
+        self.assertAlmostEqual(ed.session.items[1].points[1][1], 100.0, places=1)
+        count, rev = len(ed.session.items), ed.revision
+        for tool in ("rect", "ellipse", "arrow", "mosaic"):
+            ed.set_tool(tool)
+            self.drag(ed, (300, 100), (302, 101))
+        self.assertEqual((len(ed.session.items), ed.revision), (count, rev))
+        # 拖曳中按復原或切換工具：放棄這次圖形
+        ed.set_tool("rect")
+        ed.press(10, 10)
+        ed.drag_to(80, 80)
+        ed.undo()
+        ed.release()
+        ed.press(10, 10)
+        ed.drag_to(80, 80)
+        ed.set_tool("ellipse")
+        ed.release()
+        self.assertEqual(len(ed.session.items), count)
+        # 拖出圖片外會被限制在圖片內
+        ed.set_tool("rect")
+        self.drag(ed, (500, 200), (900, 900))
+        self.assertEqual(ed.session.items[-1].points[1], (600.0, 300.0))
+
+    def test_text_box_add_edit_delete(self) -> None:
+        ed = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
+        ed.set_tool("text")
+        ed.press(120, 80)
+        ed.release()
+        self.assertEqual(ed.text_request, (120, 80))
+        self.assertEqual(ed.session.items, [])
+        self.assertFalse(ed.add_text("   ", 120, 80))
+        self.assertTrue(ed.add_text("  登入  按鈕\n在這 ", 120, 80))
+        item = ed.session.items[0]
+        self.assertEqual((item.kind, item.text, ed.last_change), ("text", "登入 按鈕 在這", "text"))
+        self.assertEqual(ed.session.hit_test(120, 80), 0)
+        ed.press(120, 80)  # 文字工具點在既有文字上：選取並可拖曳，不會再開輸入框
+        self.assertIsNone(ed.text_request)
+        ed.drag_to(150, 90)
+        ed.release()
+        self.assertEqual((item.x, item.y), (150, 90))
+        self.assertTrue(ed.set_text(0, "改過"))
+        self.assertEqual(item.text, "改過")
+        self.assertTrue(ed.set_text(0, ""))
+        self.assertEqual(ed.session.items, [])
+        ed.undo()
+        self.assertEqual(ed.session.items[0].text, "改過")
+        # 數字鍵快速標記仍然有效，文字工具不會吃掉數字
+        ed.handle_key("5", "5", 0, (0, 0), (300, 200), (0, 0))
+        ed.commit_typing()
+        self.assertEqual(ed.session.items[-1].kind, "number")
+
+    def test_mosaic_pixelates_only_its_area(self) -> None:
+        base = Image.new("RGB", (200, 100), "white")
+        for x in range(200):
+            for y in range(100):
+                if (x + y) % 2:
+                    base.putpixel((x, y), (0, 0, 0))
+        ed = new_editor(200, 100)
+        ed.session.base_image = base
+        ed.set_tool("mosaic")
+        self.drag(ed, (20.4, 10.4), (80.4, 50.4))
+        item = ed.session.items[0]
+        self.assertEqual(item.points, [(20.0, 10.0), (80.0, 50.0)])
+        out = ed.session.render_onto_image(base)
+        block = [out.getpixel((x, y)) for x in range(20, 30) for y in range(10, 20)]
+        self.assertEqual(len(set(block)), 1)  # 同一格馬賽克顏色一致，原本的棋盤格被抹掉
+        self.assertNotIn(block[0], ((0, 0, 0), (255, 255, 255)))
+        self.assertEqual(out.getpixel((100, 70)), base.getpixel((100, 70)))
+        self.assertEqual(out.getpixel((19, 10)), base.getpixel((19, 10)))
+        # 馬賽克固定在最底層，後畫的紅框不會被蓋掉
+        ed.set_tool("rect")
+        self.drag(ed, (0, 0), (100, 60))
+        self.assertEqual(ed.session.ordered_indices_for_render()[0], 0)
+        # 沒有底圖時（例如點選判定）也不會出錯
+        ed.session.base_image = None
+        self.assertEqual(ed.session.hit_test(50, 30), 0)
+
+    def test_crop_is_undoable_and_kept_out_of_layers(self) -> None:
+        base = Image.new("RGB", (600, 300), "white")
+        ed = new_editor()
+        ed.set_tool("crop")
+        self.drag(ed, (500, 250), (100.4, 50.6))
+        self.assertEqual((ed.session.crop, ed.last_change), ((100, 51, 500, 250), "crop"))
+        self.assertEqual(ed.session.items, [])
+        self.assertEqual(ed.session.render_onto_image(base).size, (400, 199))
+        self.drag(ed, (300, 100), (302, 101))  # 單點一下取消裁切
+        self.assertIsNone(ed.session.crop)
+        ed.undo()
+        self.assertEqual(ed.session.crop, (100, 51, 500, 250))
+        ed.clear()  # 清空標註不會取消裁切
+        self.assertEqual(ed.session.crop, (100, 51, 500, 250))
+        ed.set_tool("crop")
+        self.drag(ed, (0, 0), (900, 900))
+        self.assertEqual(ed.session.crop, (0, 0, 600, 300))
+
+    def test_new_layers_round_trip_and_old_versions_skip_them(self) -> None:
+        base = Image.new("RGB", (600, 300), "white")
+        with tempfile.TemporaryDirectory() as tmp:
+            ed = new_editor()
+            for tool, a, b in (("rect", (10, 10), (90, 60)), ("ellipse", (100, 10), (190, 60)),
+                               ("arrow", (200, 10), (290, 60)), ("mosaic", (300, 10), (390, 60)),
+                               ("crop", (5, 5), (500, 280))):
+                ed.set_tool(tool)
+                self.drag(ed, a, b)
+            ed.add_text("說明文字", 50, 150)
+            ed.set_tool("badge")
+            ed.press(450, 150)
+            ed.release()
+            saved = save_capture_pair(image=ed.session.render_onto_image(base), text="", temp_dir=Path(tmp),
+                                      raw_image=base, layers=ed.session.to_list(), custom_stem="tools")
+            self.assertEqual(Image.open(saved.png_path).size, (495, 275))
+            raw = json.loads(layers_json_path_for(Path(tmp), "tools").read_text(encoding="utf-8"))
+            self.assertEqual([i["kind"] for i in raw["items"]],
+                             ["rect", "ellipse", "arrow", "mosaic", "text", "badge", "crop"])
+            img, session = load_capture_layers(saved)
+            self.assertEqual(img.size, (600, 300))  # 原圖完整保留，裁切可以再改
+            self.assertEqual(session.to_list(), ed.session.to_list())
+            self.assertEqual(session.crop, (5, 5, 500, 280))
+            again = save_updated_capture_layers(saved, img, session)
+            self.assertEqual(again.size, (495, 275))
+
+            # 模擬舊版 1.x 的讀檔規則：圖形與裁切沒有文字而被略過，文字方塊顯示成數字標籤，不會崩潰。
+            def old_load(items: list[dict]) -> list[str]:
+                kept = []
+                for r in items:
+                    if r.get("kind") in ("pen", "highlighter") and r.get("points"):
+                        kept.append(r["kind"])
+                    elif str(r.get("text", "")).strip():
+                        kept.append(r["kind"])
+                return kept
+
+            self.assertEqual(old_load(raw["items"]), ["text", "badge"])
+
+    def test_malformed_new_layer_entries_are_ignored(self) -> None:
+        s = AnnotationSession()
+        s.load_list([
+            {"kind": "rect", "points": [[1, 1]]},
+            {"kind": "arrow"},
+            {"kind": "crop", "points": "bad"},
+            {"kind": "crop", "points": [[10, 10], [10, 50]]},
+            {"kind": "ellipse", "points": [[0, 0], [20, 10]], "scale": 1.2},
+            {"kind": "text", "text": ""},
+        ])
+        self.assertEqual([i.kind for i in s.items], ["ellipse"])
+        self.assertIsNone(s.crop)
+        self.assertEqual((s.items[0].x, s.items[0].y), (10.0, 5.0))
 
 
 if __name__ == "__main__":

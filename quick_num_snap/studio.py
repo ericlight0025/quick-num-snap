@@ -44,11 +44,25 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         "ocr": [(3, 7, 3, 4, 21, 4, 21, 7), (12, 4, 12, 20), (8, 20, 16, 20)],
         "check": [(3, 12, 9, 18, 21, 5)],
         "grip": [],
+        "rect": [(3, 5, 21, 5, 21, 19, 3, 19, 3, 5)],
+        "ellipse": [],
+        "arrow": [(4, 20, 19, 5), (10, 5, 19, 5, 19, 14)],
+        "text": [(5, 6, 5, 4, 19, 4, 19, 6), (12, 4, 12, 20), (9, 20, 15, 20)],
+        "mosaic": [],
+        "crop": [(7, 2, 7, 17, 22, 17), (2, 7, 17, 7, 17, 22)],
     }
     im = Image.new("RGBA", (120, 120))
     draw = ImageDraw.Draw(im)
     if name == "badge":
         draw.ellipse((11, 11, 109, 109), outline=color, width=10)
+    if name == "ellipse":
+        draw.ellipse((11, 21, 109, 99), outline=color, width=10)
+    if name == "mosaic":
+        for i in range(3):
+            for j in range(3):
+                if (i + j) % 2 == 0:
+                    draw.rectangle((15 + i * 30, 15 + j * 30, 45 + i * 30, 45 + j * 30), fill=color)
+        draw.rectangle((15, 15, 105, 105), outline=color, width=8)
     if name == "grip":
         for x in (45, 75):
             for y in (23, 60, 97):
@@ -80,6 +94,13 @@ def button(parent: tk.Misc, text: str, action: Callable, scale: float, *,
     return btn
 
 
+# 編輯視窗才有的進階工具：圖示＋快捷鍵，維持單列工具列寬度。名稱用於狀態列提示。
+EXTRA_TOOLS: tuple[tuple[ToolMode, str, str], ...] = (
+    ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"), ("arrow", "A", "箭頭"),
+    ("text", "T", "文字"), ("mosaic", "X", "馬賽克"), ("crop", "C", "裁切"),
+)
+
+
 def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
     group = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
     group.pack(side="left")
@@ -88,6 +109,20 @@ def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.
                                ("highlighter", "螢光筆  H", "#F9D86A")):
         btn = button(group, label, lambda m=mode: choose(m), scale, glyph=mode, color=color)
         btn.pack(side="left", padx=1)
+        buttons[mode] = btn
+    return buttons
+
+
+def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
+    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切），不佔上方工具列寬度。"""
+    rail = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
+    rail.pack(side="left", fill="y")
+    buttons = {}
+    for mode, key, _name in EXTRA_TOOLS:
+        btn = button(rail, key, lambda m=mode: choose(m), scale, glyph=mode,
+                     color="#FF9396" if mode in ("rect", "ellipse", "arrow") else TEXT)
+        btn.configure(padx=round(6 * scale), pady=round(3 * scale), anchor="w")
+        btn.pack(side="top", fill="x")
         buttons[mode] = btn
     return buttons
 
@@ -162,7 +197,9 @@ def draw_layers(canvas: tk.Canvas, edit, origin: tuple[float, float], scale: flo
     shown: list[ImageTk.PhotoImage] = []
 
     def place(item: AnnotationItem, typing: bool) -> tuple[int, int, int, int] | None:
-        photo = cache.photo(get_item_sprite(item, hex_color=session.badge_color, active_typing=typing), scale)
+        sprite = get_item_sprite(item, hex_color=session.badge_color, active_typing=typing,
+                                 base=getattr(session, "base_image", None))
+        photo = cache.photo(sprite, scale)
         cx, cy = int(round(ox + item.x * scale)), int(round(oy + item.y * scale))
         hw, hh = photo.width() // 2, photo.height() // 2
         if view and (cx + hw < -50 or cy + hh < -50 or cx - hw > view[0] + 50 or cy - hh > view[1] + 50):
@@ -196,3 +233,32 @@ def draw_live_stroke(canvas: tk.Canvas, points: list[tuple[float, float]], tool:
     else:
         canvas.create_line(*[v for pt in points for v in pt], fill=color, width=width, capstyle=tk.ROUND,
                            joinstyle=tk.ROUND, stipple=stipple, tags="live_stroke")
+
+
+def draw_live_shape(canvas: tk.Canvas, tool: str, a: tuple[float, float], b: tuple[float, float], width: int) -> None:
+    """畫出拖曳中的矩形、圓形、箭頭、馬賽克或裁切範圍預覽。座標為畫布座標。"""
+    canvas.delete("live_stroke")
+    (x0, y0), (x1, y1) = a, b
+    if tool == "arrow":
+        canvas.create_line(x0, y0, x1, y1, fill="#EF4444", width=width, capstyle=tk.ROUND,
+                           arrow=tk.LAST, arrowshape=(width * 4, width * 4, width * 2), tags="live_stroke")
+    elif tool == "ellipse":
+        canvas.create_oval(x0, y0, x1, y1, outline="#EF4444", width=width, tags="live_stroke")
+    elif tool == "rect":
+        canvas.create_rectangle(x0, y0, x1, y1, outline="#EF4444", width=width, tags="live_stroke")
+    elif tool == "mosaic":
+        canvas.create_rectangle(x0, y0, x1, y1, outline=TEXT, fill="#808080", stipple="gray50",
+                                dash=(4, 3), width=2, tags="live_stroke")
+    else:
+        canvas.create_rectangle(x0, y0, x1, y1, outline=ACCENT, width=2, dash=(6, 4), tags="live_stroke")
+
+
+def draw_crop_mask(canvas: tk.Canvas, image_box: tuple[float, float, float, float],
+                   crop_box: tuple[float, float, float, float], tag: str) -> None:
+    """裁切範圍以外蓋上半透明暗色，並畫出裁切框。原圖保留，輸出時才裁切。"""
+    ix0, iy0, ix1, iy1 = image_box
+    cx0, cy0, cx1, cy1 = crop_box
+    for box in ((ix0, iy0, ix1, cy0), (ix0, cy1, ix1, iy1), (ix0, cy0, cx0, cy1), (cx1, cy0, ix1, cy1)):
+        if box[2] > box[0] and box[3] > box[1]:
+            canvas.create_rectangle(*box, fill="#000000", outline="", stipple="gray75", tags=tag)
+    canvas.create_rectangle(cx0, cy0, cx1, cy1, outline=ACCENT, width=2, dash=(6, 4), tags=tag)

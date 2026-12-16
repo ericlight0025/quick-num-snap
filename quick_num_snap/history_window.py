@@ -12,7 +12,7 @@ from PIL import Image, ImageTk
 from . import __version__, studio as ui
 from .annotator import AnnotationSession, ToolMode, stroke_width_for
 from .config import AppConfig
-from .editing import STROKE_TOOLS, AnnotationEditor, key_modifiers
+from .editing import DRAW_TOOLS, AnnotationEditor, key_modifiers
 from .logging_utils import get_logger
 from .storage import (
     SavedCapture,
@@ -39,12 +39,31 @@ _SAVED_MESSAGES = {
     "number": "已標上數字並同步剪貼簿",
     "pen": "已新增紅筆標記並同步剪貼簿",
     "highlighter": "已新增螢光筆標記並同步剪貼簿",
+    "rect": "已新增矩形框並同步剪貼簿",
+    "ellipse": "已新增圓形框並同步剪貼簿",
+    "arrow": "已新增箭頭並同步剪貼簿",
+    "text": "已更新文字方塊並同步剪貼簿",
+    "mosaic": "已加上馬賽克並同步剪貼簿",
+    "crop": "已更新裁切範圍並同步剪貼簿",
     "move": "已移動圖層並更新剪貼簿",
     "nudge": "已微調圖層位置並同步剪貼簿",
     "resize": "已調整圖層大小並同步剪貼簿",
     "delete": "已刪除標號並同步剪貼簿",
     "clear": "已清空所有標號圖層",
     "undo": "已復原圖層變更",
+}
+
+# 切換工具時在狀態列顯示的操作說明
+_TOOL_HINTS = {
+    "badge": "序號：點空白處依序標號，按住圖層可拖曳移動",
+    "pen": "紅筆：拖曳畫線，按住 Shift 畫直線",
+    "highlighter": "螢光筆：拖曳標記，按住 Shift 畫直線",
+    "rect": "矩形框：拖曳框出重點，按住 Shift 畫正方形",
+    "ellipse": "圓形框：拖曳圈出重點，按住 Shift 畫正圓",
+    "arrow": "箭頭：從起點拖到目標，按住 Shift 鎖定 45 度",
+    "text": "文字：點空白處輸入說明文字（可打中文），雙擊文字可修改",
+    "mosaic": "馬賽克：拖曳蓋住要遮的個資",
+    "crop": "裁切：拖曳選出要保留的範圍，單點一下取消裁切，Ctrl+Z 可復原",
 }
 
 
@@ -73,7 +92,7 @@ class HistoryWindow:
         self._base_img: Image.Image | None = None
         self._default_scale = round(config.default_scale * max(1.0, self._dpi_scale * 0.85), 2)
         # 選取、拖曳、筆畫、數字輸入與復原紀錄，和擷圖浮窗共用同一套邏輯。
-        self._edit = AnnotationEditor(AnnotationSession(self._default_scale, config.badge_color))
+        self._edit = AnnotationEditor(AnnotationSession(self._default_scale, config.badge_color), extra_tools=True)
         self._saved_revision = self._edit.revision
 
         # 圖片縮放與平移狀態
@@ -94,6 +113,7 @@ class HistoryWindow:
 
         self._tool_btns: dict[ToolMode, tk.Button] = {}
         self._mouse_canvas_pos: tuple[int, int] = (200, 150)
+        self._text_dialog: tk.Toplevel | None = None
 
         self._front_timer: str | None = None
         self._status_timer: str | None = None
@@ -216,7 +236,7 @@ class HistoryWindow:
         self._status_lbl = tk.Label(footer, textvariable=self._status_var, bg=ui.SURFACE,
                                     font=ui.font(s, 12), anchor="w")
         self._status_lbl.pack(side="left")
-        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   滾輪縮放   ·   空白鍵＋拖曳平移   ·   Ctrl+Z 復原",
+        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   U 框 O 圓 A 箭頭 T 文字 X 馬賽克 C 裁切   ·   滾輪縮放   ·   Ctrl+Z 復原",
                  bg=ui.SURFACE, fg=ui.MUTED, anchor="w", font=ui.font(s, 11))
         self._shortcuts.pack(side="left", fill="x", expand=True, padx=gap)
         tk.Frame(self.win, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
@@ -305,6 +325,9 @@ class HistoryWindow:
         self._dimensions = tk.StringVar()
         tk.Label(zoom, textvariable=self._dimensions, bg=ui.SURFACE, fg=ui.MUTED,
                  font=ui.font(s, 12)).pack(side="left", padx=gap)
+        self._tool_btns.update(ui.tool_rail(img_card, s, self._set_tool_mode))
+        self._refresh_tool_button_styles()
+        tk.Frame(img_card, bg=ui.LINE, width=1).pack(side="left", fill="y")
         self.editor_canvas = tk.Canvas(img_card, bg=ui.CANVAS, highlightthickness=0,
                                        bd=0, cursor="tcross", width=1, height=1)
         self.editor_canvas.pack(fill="both", expand=True)
@@ -312,6 +335,7 @@ class HistoryWindow:
         self.editor_canvas.bind("<ButtonPress-1>", self._on_canvas_left_down)
         self.editor_canvas.bind("<B1-Motion>", self._on_canvas_left_drag)
         self.editor_canvas.bind("<ButtonRelease-1>", self._on_canvas_left_up)
+        self.editor_canvas.bind("<Double-Button-1>", self._on_canvas_double_click)
         self.editor_canvas.bind("<ButtonPress-2>", self._on_pan_start)
         self.editor_canvas.bind("<B2-Motion>", self._on_pan_drag)
         self.editor_canvas.bind("<ButtonRelease-2>", self._on_pan_end)
@@ -352,8 +376,10 @@ class HistoryWindow:
             self._layer_indices = self._session.ordered_indices_for_render()[::-1]
             self._layer_count.set(f"圖層   {len(rows)}")
             box.delete(0, "end")
-            names = {"pen": "紅筆", "highlighter": "螢光筆", "number": "數字", "badge": "序號"}
-            colors = {"pen": "#FF9396", "highlighter": "#F9D86A"}
+            names = {"pen": "紅筆", "highlighter": "螢光筆", "number": "數字", "badge": "序號",
+                     "rect": "矩形", "ellipse": "圓形", "arrow": "箭頭", "text": "文字", "mosaic": "馬賽克"}
+            colors = {"pen": "#FF9396", "highlighter": "#F9D86A", "rect": "#FF9396", "ellipse": "#FF9396",
+                      "arrow": "#FF9396"}
             for i in self._layer_indices:
                 kind, text = rows[i]
                 box.insert("end", f"  {i + 1:02}     {names.get(kind, kind)}    {text}")
@@ -601,7 +627,8 @@ class HistoryWindow:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             items = data.get("items") if isinstance(data, dict) else data
-            count = len(items or [])
+            # 裁切範圍不是標註圖層，不計入數量
+            count = sum(1 for it in items or [] if not (isinstance(it, dict) and it.get("kind") == "crop"))
         except Exception:
             count = 0
         self._layer_count_cache[str(cap.png_path)] = (mtime, count)
@@ -807,6 +834,7 @@ class HistoryWindow:
             base_img, session = None, AnnotationSession(self._default_scale, self.config.badge_color)
             self._flash_status(f"載入失敗: {exc}", is_error=True)
         self._base_img = base_img
+        session.base_image = base_img  # 畫面上的馬賽克取樣自原圖
         # 換圖時重設選取、進行中的操作與復原紀錄，避免不同圖片互相影響。
         self._edit.load(session, *(base_img.size if base_img is not None else (0, 0)))
         self._saved_revision = self._edit.revision
@@ -823,6 +851,9 @@ class HistoryWindow:
 
     def _update_file_meta_label(self, cap: SavedCapture) -> None:
         dims = f"{self._base_img.width}×{self._base_img.height}" if self._base_img else ""
+        crop = self._session.crop if self._base_img is not None else None
+        if crop is not None:
+            dims = f"裁切後 {crop[2] - crop[0]}×{crop[3] - crop[1]}（原圖 {dims}）"
         self._file_var.set(cap.png_path.name)
         self._dimensions.set(f"{dims} px" if dims else "")
 
@@ -994,6 +1025,11 @@ class HistoryWindow:
             pad=int(4 * self.ui_scale), outline=max(2, int(round(1.5 * self.ui_scale))), dash=(4, 3),
             tag="layer", view=(cw, ch),
         )
+        crop = self._session.crop
+        if crop is not None:
+            ui.draw_crop_mask(self.editor_canvas, (self._off_x, self._off_y, self._off_x + disp_w, self._off_y + disp_h),
+                              (self._off_x + crop[0] * s, self._off_y + crop[1] * s,
+                               self._off_x + crop[2] * s, self._off_y + crop[3] * s), "layer")
         self._draw_live_stroke_in_editor()
 
     # ---------------- 工具模式、圖層拖曳、筆畫繪製、縮放、方向鍵微調 ----------------
@@ -1001,7 +1037,13 @@ class HistoryWindow:
         self._edit.set_tool(mode)
         self._refresh_tool_button_styles()
         self._apply()
+        self._show_tool_hint()
         self.editor_canvas.focus_set()
+
+    def _show_tool_hint(self) -> None:
+        hint = _TOOL_HINTS.get(self._edit.tool)
+        if hint:
+            self._flash_status(hint)
 
     def _refresh_tool_button_styles(self) -> None:
         ui.select_tool(self._tool_btns, self._edit.tool)
@@ -1044,10 +1086,17 @@ class HistoryWindow:
 
     def _draw_live_stroke_in_editor(self) -> None:
         stroke = self._edit.stroke
+        s = self._disp_scale
+        shape = self._edit.shape
+        if shape is not None:
+            width = max(2, int(round(stroke_width_for("pen", self._session.current_scale) * s)))
+            a = (self._off_x + shape.start[0] * s, self._off_y + shape.start[1] * s)
+            b = (self._off_x + shape.end[0] * s, self._off_y + shape.end[1] * s)
+            ui.draw_live_shape(self.editor_canvas, self._edit.tool, a, b, width)
+            return
         if stroke is None:
             self.editor_canvas.delete("live_stroke")
             return
-        s = self._disp_scale
         width = max(2, int(round(stroke_width_for(self._edit.tool, self._session.current_scale) * s)))
         pts = [(self._off_x + x * s, self._off_y + y * s) for x, y in stroke.preview]
         ui.draw_live_stroke(self.editor_canvas, pts, self._edit.tool, width)
@@ -1066,7 +1115,7 @@ class HistoryWindow:
 
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
         if self._is_inside_image(ix, iy):
-            if self._edit.tool in STROKE_TOOLS:
+            if self._edit.tool in DRAW_TOOLS:
                 hit = None
                 self.editor_canvas.configure(cursor="pencil" if self._edit.tool == "pen" else "tcross")
             else:
@@ -1091,11 +1140,88 @@ class HistoryWindow:
         ix, iy = self._canvas_to_image_coords(event.x, event.y)
         if self._is_inside_image(ix, iy):
             self._edit.press(ix, iy)
-            if self._edit.tool == "badge":
+            if self._edit.drag is not None:
                 self.editor_canvas.configure(cursor="fleur")
         else:
             self._edit.press_outside()
         self._apply()
+        request = self._edit.text_request
+        if request is not None:
+            self._edit.text_request = None
+            self._prompt_text("新增文字方塊", "", lambda text, at=request: self._edit.add_text(text, *at))
+
+    def _on_canvas_double_click(self, event: tk.Event) -> None:
+        """雙擊文字方塊修改內容（任何工具皆可）。
+
+        Tk 的雙擊會取代第二次按下的事件，所以先照一般按下處理，行為和單擊相同。
+        """
+        self._on_canvas_left_down(event)
+        if self._base_img is None or self._space_pan_held or self._text_dialog_open():
+            return
+        hit = self._session.hit_test(*self._canvas_to_image_coords(event.x, event.y))
+        if hit is None or self._session.items[hit].kind != "text":
+            return
+        self._edit.finish_gesture()
+        self._edit.text_request = None
+        item = self._session.items[hit]
+        self._prompt_text("修改文字方塊（清空即刪除）", item.text,
+                          lambda text, it=item: self._edit.set_text(self._session.items.index(it), text)
+                          if it in self._session.items else False)
+
+    def _text_dialog_open(self) -> bool:
+        dlg = self._text_dialog
+        try:
+            return dlg is not None and bool(dlg.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _prompt_text(self, title: str, initial: str, on_ok: Callable[[str], object]) -> None:
+        """文字方塊輸入框：可用輸入法打中文，Enter 確定、Esc 取消。"""
+        s = self.ui_scale
+        border_px = max(1, int(round(s)))
+        cap_idx = self._selected_capture_idx
+        dlg = tk.Toplevel(self.win)
+        dlg.title(title)
+        dlg.configure(bg=ui.PANEL)
+        dlg.transient(self.win)
+        dlg.resizable(False, False)
+        dw, dh = int(440 * s), int(150 * s)
+        wx = self.win.winfo_rootx() + max(20, (self.win.winfo_width() - dw) // 2)
+        wy = self.win.winfo_rooty() + max(20, (self.win.winfo_height() - dh) // 3)
+        dlg.geometry(f"{dw}x{dh}+{wx}+{wy}")
+        wrap = tk.Frame(dlg, bg=ui.PANEL, padx=int(20 * s), pady=int(14 * s),
+                        highlightbackground=ui.LINE, highlightthickness=border_px)
+        wrap.pack(fill="both", expand=True)
+        tk.Label(wrap, text=title, bg=ui.PANEL, fg=ui.TEXT, font=ui.font(s, 13, True),
+                 anchor="w").pack(fill="x", pady=(0, int(8 * s)))
+        value = tk.StringVar(value=initial)
+        entry = tk.Entry(wrap, textvariable=value, bg=ui.SURFACE, fg=ui.TEXT, insertbackground=ui.ACCENT,
+                         selectbackground=ui.PRIMARY, selectforeground="#FFFFFF", relief="flat",
+                         highlightbackground=ui.LINE, highlightcolor=ui.ACCENT,
+                         highlightthickness=border_px, font=ui.font(s, 14))
+        entry.pack(fill="x", ipady=int(4 * s))
+        row = tk.Frame(wrap, bg=ui.PANEL)
+        row.pack(fill="x", pady=(int(10 * s), 0))
+
+        def close(apply: bool) -> None:
+            text = value.get()
+            dlg.destroy()
+            # 輸入期間切換到別張擷圖時，不把文字加到另一張圖上。
+            if apply and cap_idx == self._selected_capture_idx and self._base_img is not None:
+                on_ok(text)
+                self._apply()
+            self.editor_canvas.focus_set()
+
+        ui.button(row, "確定 (Enter)", lambda: close(True), s, tone="primary").pack(side="right", padx=(int(8 * s), 0))
+        ui.button(row, "取消 (Esc)", lambda: close(False), s).pack(side="right")
+        entry.bind("<Return>", lambda _e: (close(True), "break")[1])
+        entry.bind("<KP_Enter>", lambda _e: (close(True), "break")[1])
+        dlg.bind("<Escape>", lambda _e: (close(False), "break")[1])
+        dlg.protocol("WM_DELETE_WINDOW", lambda: close(False))
+        self._text_dialog = dlg
+        dlg.grab_set()
+        entry.focus_set()
+        entry.selection_range(0, "end")
 
     def _on_canvas_left_drag(self, event: tk.Event) -> None:
         self._mouse_canvas_pos = (event.x, event.y)
@@ -1106,8 +1232,8 @@ class HistoryWindow:
             return
         _, shift = key_modifiers(event.state)
         if self._edit.drag_to(*self._canvas_to_image_coords(event.x, event.y), shift):
-            if self._edit.stroke is not None:
-                self._draw_live_stroke_in_editor()  # 畫筆畫時只更新預覽線
+            if self._edit.stroke is not None or self._edit.shape is not None:
+                self._draw_live_stroke_in_editor()  # 畫筆畫或圖形時只更新預覽
             else:
                 self._redraw_editor_canvas()
 
@@ -1188,6 +1314,9 @@ class HistoryWindow:
         action = self._edit.handle_key(keysym, event.char, event.state, (ix, iy), typing_at, self._mouse_canvas_pos)
         if action == "tool":
             self._refresh_tool_button_styles()
+            self._apply()
+            self._show_tool_hint()
+            return "break"
         elif action == "default_scale":
             self._flash_status(f"畫筆／標號尺寸：{int(round(self._session.current_scale * 100))}%")
         elif not action and keysym == "BackSpace":

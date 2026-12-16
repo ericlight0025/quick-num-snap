@@ -122,6 +122,15 @@ class TestOverlayFeatures(UiTestCase):
         self.assert_buttons_fit(ov._panel_frame, ["復原", "完成暫存", "取消", "複製文字", "螢光筆"])
         ov._cancel()
 
+    def test_capture_toolbar_stays_simple(self) -> None:
+        """按 PrintScreen 的擷圖畫面只保留序號、紅筆、螢光筆；編輯器專用工具的快捷鍵在這裡無效。"""
+        ov = self.open()
+        self.assertEqual(set(ov._tool_btns), {"badge", "pen", "highlighter"})
+        for key in ("u", "o", "a", "t", "x", "c"):
+            self.key(ov.canvas, key)
+            self.assertEqual(ov.edit.tool, "badge")
+        ov._cancel()
+
     def test_selection_reverse_drag_tiny_and_ctrl_a(self) -> None:
         ov = self.open(select=False)
         self.drag(ov.canvas, (100, 100), (104, 103))
@@ -819,6 +828,110 @@ class TestEditorFeatures(UiTestCase):
             self.c.event_generate("<ButtonRelease-1>", x=x + 40, y=y, state=BUTTON1)
             self.assertEqual(self.on_disk(), ["1"])
             self.assertAlmostEqual(hw._session.items[0].x, 120, delta=2)
+
+
+    def test_tool_rail_fits_at_minimum_size(self) -> None:
+        for dpi in (1.0, 1.5):
+            with self.subTest(dpi=dpi), \
+                    patch("quick_num_snap.history_window.monitor_bounds", return_value=(0, 0, 1024, 720)), \
+                    patch("quick_num_snap.history_window.get_system_dpi_scale", return_value=dpi):
+                hw = HistoryWindow(self.root, self.cfg)
+                hw.win.geometry("%dx%d" % hw.win.minsize())
+                hw.win.update()
+                bottom = hw.editor_canvas.winfo_rooty() + hw.editor_canvas.winfo_height()
+                for mode in ("rect", "ellipse", "arrow", "text", "mosaic", "crop"):
+                    btn = hw._tool_btns[mode]
+                    self.assertTrue(btn.winfo_ismapped(), mode)
+                    self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom + 2, mode)
+                btn = hw._tool_btns["rect"]
+                btn.invoke()
+                self.assertEqual(hw._edit.tool, "rect")
+                self.assertEqual(btn.cget("bg"), ui.SELECT)
+                hw.win.destroy()
+
+    def test_shapes_mosaic_and_crop_save_and_undo(self) -> None:
+        hw, c = self.open(), self.c
+        for key, a, b in (("u", (50, 50), (150, 120)), ("o", (200, 50), (300, 120)),
+                          ("a", (50, 200), (200, 160)), ("x", (320, 150), (420, 250))):
+            self.key(c, key)
+            self.drag(c, self.at(*a), self.at(*b))
+        self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow", "mosaic"])
+        self.assertEqual(len(self.images), 4)
+        self.assertIn("矩形", hw._layer_list.get(2))  # 清單由最上層開始，馬賽克墊底
+        self.assertIn("馬賽克", hw._layer_list.get("end"))
+        # 序號工具可以抓起矩形框拖曳移動
+        self.key(c, "b")
+        x0 = hw._session.items[0].points[0][0]
+        self.drag(c, self.at(50, 85), self.at(70, 85))
+        self.assertAlmostEqual(load_capture_layers(hw.captures[0])[1].items[0].points[0][0], x0 + 20, delta=1)
+        self.key(c, "z", state=CTRL)
+        self.assertAlmostEqual(hw._session.items[0].points[0][0], x0, delta=0.01)
+
+        self.key(c, "c")
+        self.drag(c, self.at(40, 30), self.at(440, 280))
+        cap = hw.captures[0]
+        # 畫布座標換算回圖片座標時，依視窗大小可能差 1 像素，輸出尺寸以實際裁切範圍為準。
+        x0, y0, x1, y1 = hw._session.crop
+        size = (x1 - x0, y1 - y0)
+        for got, want in zip(size, (400, 250)):
+            self.assertAlmostEqual(got, want, delta=1)
+        with Image.open(cap.png_path) as im:
+            self.assertEqual(im.size, size)
+        self.assertEqual(self.images[-1].size, size)
+        self.assertIn(f"裁切後 {size[0]}×{size[1]}", hw._dimensions.get())
+        self.assertEqual(load_capture_layers(cap)[0].size, (500, 300))  # 原圖保留
+        self.key(c, "z", state=CTRL)
+        with Image.open(cap.png_path) as im:
+            self.assertEqual(im.size, (500, 300))
+        self.assertIsNone(hw._session.crop)
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow"])
+
+    def test_text_box_dialog_add_and_edit(self) -> None:
+        hw, c = self.open(), self.c
+        self.key(c, "t")
+        self.click(c, *self.at(150, 100))
+        dlg = hw._text_dialog
+        self.assertTrue(dlg.winfo_exists())
+        entry = next(w for w in dlg.winfo_children()[0].winfo_children() if isinstance(w, tk.Entry))
+        entry.insert(0, "點這裡登入")
+        self.key(entry, "Return")
+        self.assertFalse(dlg.winfo_exists())
+        self.assertEqual(self.on_disk(), ["點這裡登入"])
+        self.assertEqual(hw._session.items[0].kind, "text")
+        self.assertEqual(self.root.focus_get(), c)
+
+        # 雙擊修改；Esc 取消不改動
+        x, y = map(int, self.at(150, 100))
+        self.click(c, x, y)  # 兩次快速點擊，由 Tk 判定為雙擊
+        self.click(c, x, y)
+        dlg = hw._text_dialog
+        entry = next(w for w in dlg.winfo_children()[0].winfo_children() if isinstance(w, tk.Entry))
+        self.assertEqual(entry.get(), "點這裡登入")
+        self.key(entry, "Escape")
+        self.assertEqual(self.on_disk(), ["點這裡登入"])
+        self.click(c, x, y)  # 兩次快速點擊，由 Tk 判定為雙擊
+        self.click(c, x, y)
+        entry = next(w for w in hw._text_dialog.winfo_children()[0].winfo_children() if isinstance(w, tk.Entry))
+        entry.delete(0, "end")
+        entry.insert(0, "改成這段")
+        self.key(entry, "Return")
+        self.assertEqual(self.on_disk(), ["改成這段"])
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["點這裡登入"])
+
+    def test_text_dialog_does_not_write_to_another_capture(self) -> None:
+        hw, c = self.open(("甲", "乙")), self.c
+        self.key(c, "t")
+        self.click(c, *self.at(150, 100))
+        dlg = hw._text_dialog
+        entry = next(w for w in dlg.winfo_children()[0].winfo_children() if isinstance(w, tk.Entry))
+        entry.insert(0, "不該出現")
+        hw._on_card_click(1)
+        self.key(entry, "Return")
+        self.assertEqual(self.on_disk(), [])
+        hw._on_card_click(0)
+        self.assertEqual(self.on_disk(), [])
 
 
 if __name__ == "__main__":
