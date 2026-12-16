@@ -81,3 +81,5 @@ EXE 由 GitHub Actions 打包，並在 Windows 上實際用滑鼠畫過紅筆與
 git tag v1.2.0
 git push origin v1.2.0
 ```
+
+也可以在 GitHub 網頁的 Releases 直接建立新標籤並發佈，約 3 分鐘後 EXE 會自動附上。
