@@ -13,10 +13,11 @@ import traceback
 from types import TracebackType
 
 from .capture_overlay import CaptureOverlay, CaptureResult
-from .config import AppConfig, load_config
+from .config import HOTKEY_FIELDS, AppConfig, load_config, save_config
 from PIL import Image
 
 from .history_window import HistoryWindow
+from .hotkey_settings import HotkeySettingsDialog
 from .logging_utils import get_logger, setup_logging
 from .ocr_engine import WindowsOcrWorker
 from .pin_window import PinWindow
@@ -77,9 +78,13 @@ class QuickNumSnapApp:
         self._delay_job: str | None = None
         self._delay_left: int = 0
         self.pins: list[PinWindow] = []
+        self._hotkey_dialog: HotkeySettingsDialog | None = None
 
     def is_capturing(self) -> bool:
-        return self._active_overlay is not None or self._capture_pending or self._delay_job is not None
+        # 快捷鍵設定開著時也暫停擷圖熱鍵，避免錄製時按到現有熱鍵就跳出擷圖畫面
+        settings_open = self._hotkey_dialog is not None and not self._hotkey_dialog.closed
+        return self._active_overlay is not None or self._capture_pending or self._delay_job is not None \
+            or settings_open
 
     def start(self) -> None:
         logger.info("QuickNumSnap 啟動 (mode=%s, show_on_start=%s)", self.mode, self.show_window_on_start)
@@ -98,6 +103,25 @@ class QuickNumSnapApp:
             return
 
         # 預設：常駐系統匣，不主動彈出多餘視窗；雙擊系統匣或擷完圖再進入編輯視窗
+        self._start_tray_host()
+
+        if self.show_window_on_start:
+            self._open_editor_window()
+        else:
+            keys = (["PrintScreen"] if self.config.use_print_screen else []) + \
+                ([self.config.backup_hotkey] if self.config.backup_hotkey else [])
+            hk_desc = "（或 ".join(keys) + "）" if len(keys) == 2 else (keys[0] if keys else "系統匣圖示")
+            self._tray_host.show_balloon(
+                "Quick Num Snap 已常駐系統匣",
+                f"直接按 {hk_desc} 即可擷圖標號並自動產生文字。",
+            )
+
+        self.root.after(40, self._poll_commands)
+        self.root.mainloop()
+        self._cleanup()
+
+    def _start_tray_host(self) -> list[str]:
+        """啟動系統匣與全域熱鍵；回傳無法註冊的熱鍵（以設定欄位名稱表示）。"""
         self._tray_host = Win32TrayAndHotkeyHost(
             command_queue=self.cmd_queue,
             use_print_screen=self.config.use_print_screen,
@@ -107,21 +131,32 @@ class QuickNumSnapApp:
         )
         self._tray_host.start()
         logger.info("系統匣與熱鍵已啟動 (prtsc_mode=%s, backup=%r)", self._tray_host.prtsc_mode, self.config.backup_hotkey)
-        if self._tray_host.failed_hotkeys:
-            logger.warning("下列擷圖熱鍵已被其他程式佔用，改用系統匣選單：%s", self._tray_host.failed_hotkeys)
+        fields = {"capture": "backup_hotkey", "capture_window": "window_hotkey", "capture_screen": "screen_hotkey",
+                  "capture_repeat": "repeat_region_hotkey", "capture_delay": "delay_hotkey"}
+        failed = [fields[cmd] for cmd in self._tray_host.failed_hotkeys if cmd in fields]
+        if failed:
+            logger.warning("下列擷圖熱鍵已被其他程式佔用，改用系統匣選單：%s", failed)
+        return failed
 
-        if self.show_window_on_start:
-            self._open_editor_window()
-        else:
-            hk_desc = f"PrintScreen（或 {self.config.backup_hotkey}）" if self.config.backup_hotkey else "PrintScreen"
-            self._tray_host.show_balloon(
-                "Quick Num Snap 已常駐系統匣",
-                f"直接按 {hk_desc} 即可擷圖標號並自動產生文字。",
-            )
+    # ---------------- 快捷鍵設定 ----------------
+    def open_hotkey_settings(self) -> HotkeySettingsDialog:
+        if self._hotkey_dialog is not None and not self._hotkey_dialog.closed:
+            self._hotkey_dialog.win.lift()
+            self._hotkey_dialog.win.focus_force()
+            return self._hotkey_dialog
+        self._hotkey_dialog = HotkeySettingsDialog(self.root, self.config, on_save=self.apply_hotkey_settings)
+        return self._hotkey_dialog
 
-        self.root.after(40, self._poll_commands)
-        self.root.mainloop()
-        self._cleanup()
+    def apply_hotkey_settings(self, new_config: AppConfig) -> list[str]:
+        """寫入 config.json 並立即重新註冊熱鍵，不必重開程式。"""
+        save_config(new_config)
+        # 編輯視窗等處拿著同一個設定物件，直接更新它的欄位
+        for field in (*HOTKEY_FIELDS, "use_print_screen", "capture_delay_sec"):
+            setattr(self.config, field, getattr(new_config, field))
+        if self.mode != "tray" or self._tray_host is None:
+            return []  # 沒有常駐：下次啟動常駐時套用
+        self._tray_host.stop()
+        return self._start_tray_host()
 
     def _poll_commands(self) -> None:
         try:
@@ -150,6 +185,8 @@ class QuickNumSnapApp:
             self.cancel_delayed_capture()
         elif name == "pin_latest":
             self.pin_latest()
+        elif name == "hotkey_settings":
+            self.open_hotkey_settings()
         elif name == "history":
             self._open_editor_window()
         elif name == "open_dir":

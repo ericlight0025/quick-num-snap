@@ -1423,6 +1423,8 @@ class HistoryWindow:
         menu = tk.Menu(self.win, tearoff=False)
         for label, cmd in self._capture_menu_items():
             menu.add_command(label=label, command=lambda c=cmd: self.on_command and self.on_command(c))
+        menu.add_separator()
+        menu.add_command(label="快捷鍵設定…", command=lambda: self.on_command and self.on_command("hotkey_settings"))
         btn = self._capture_menu_btn
         try:
             menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())

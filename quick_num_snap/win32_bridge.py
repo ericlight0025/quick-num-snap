@@ -203,6 +203,7 @@ ID_TRAY_SCREEN = 1006
 ID_TRAY_REPEAT = 1007
 ID_TRAY_PIN_LATEST = 1008
 ID_TRAY_CANCEL_DELAY = 1009
+ID_TRAY_HOTKEY_SETTINGS = 1010
 ID_TRAY_DELAY_BASE = 1100  # 1100 + 秒數：延遲擷圖
 TRAY_DELAY_CHOICES = (3, 5, 10)
 TIMER_TRAY_SINGLE_CLICK = 1
@@ -762,11 +763,20 @@ def parse_hotkey_spec(spec: str) -> tuple[int, int] | None:
         return mods, ord(key_part)
     if key_part.startswith("F") and key_part[1:].isdigit():
         fn = int(key_part[1:])
-        if 1 <= fn <= 12:
+        if 1 <= fn <= 24:
             return mods, 0x70 + (fn - 1)
     if key_part in {"PRTSC", "PRINTSCREEN", "SNAPSHOT"}:
         return mods, VK_SNAPSHOT
+    if key_part in NAMED_KEYS:
+        return mods, NAMED_KEYS[key_part]
     return None
+
+
+# 快捷鍵設定可錄製的其他按鍵（名稱一律大寫比對）
+NAMED_KEYS = {
+    "PAUSE": 0x13, "SCROLLLOCK": 0x91, "INSERT": 0x2D, "DELETE": 0x2E, "HOME": 0x24, "END": 0x23,
+    "PAGEUP": 0x21, "PAGEDOWN": 0x22, "SPACE": 0x20,
+}
 
 
 class _PrintScreenState:
@@ -855,8 +865,14 @@ class Win32TrayAndHotkeyHost:
             pass
 
     def _default_tip(self) -> str:
-        extra_hk = f"（備援 {self.backup_hotkey}）" if self.backup_hotkey else ""
-        return f"Quick Num Snap — 按 PrintScreen 擷圖標號+文字辨識{extra_hk}"
+        keys = self._capture_label().strip() or "系統匣圖示"
+        return f"Quick Num Snap — 按 {keys} 擷圖標號+文字辨識"
+
+    def _capture_label(self) -> str:
+        keys = ["PrintScreen"] if self.use_print_screen else []
+        if self.backup_hotkey.strip() and "capture" not in self.failed_hotkeys:
+            keys.append(self.backup_hotkey.strip())
+        return f"\t{'／'.join(keys)}" if keys else ""
 
     def _hotkey_label(self, cmd: str) -> str:
         spec = (self.command_hotkeys.get(cmd) or "").strip()
@@ -879,7 +895,7 @@ class Win32TrayAndHotkeyHost:
         if not hmenu:
             return
         try:
-            user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_CAPTURE, "立即擷圖 (PrintScreen)")
+            user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_CAPTURE, "立即擷圖" + self._capture_label())
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_WINDOW, "擷取目前視窗" + self._hotkey_label("capture_window"))
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_SCREEN, "擷取整個螢幕" + self._hotkey_label("capture_screen"))
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_REPEAT, "重複上次框選範圍" + self._hotkey_label("capture_repeat"))
@@ -895,6 +911,7 @@ class Win32TrayAndHotkeyHost:
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_PIN_LATEST, "釘選最新擷圖到桌面最上層")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_HISTORY, "檢視暫存圖文紀錄")
+            user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_HOTKEY_SETTINGS, "快捷鍵設定…")
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_OPEN_DIR, "開啟暫存資料夾 (captures)")
             user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
             user32.AppendMenuW(hmenu, MF_STRING, ID_TRAY_EXIT, "結束 Quick Num Snap")
@@ -958,7 +975,8 @@ class Win32TrayAndHotkeyHost:
                 cmd_id = wparam & 0xFFFF
                 simple = {ID_TRAY_CAPTURE: "capture", ID_TRAY_WINDOW: "capture_window",
                           ID_TRAY_SCREEN: "capture_screen", ID_TRAY_REPEAT: "capture_repeat",
-                          ID_TRAY_PIN_LATEST: "pin_latest", ID_TRAY_CANCEL_DELAY: "cancel_delay"}
+                          ID_TRAY_PIN_LATEST: "pin_latest", ID_TRAY_CANCEL_DELAY: "cancel_delay",
+                          ID_TRAY_HOTKEY_SETTINGS: "hotkey_settings"}
                 if cmd_id in simple:
                     self._emit(simple[cmd_id])
                 elif ID_TRAY_DELAY_BASE < cmd_id <= ID_TRAY_DELAY_BASE + 60:
@@ -1035,7 +1053,8 @@ class Win32TrayAndHotkeyHost:
         parsed_backup = parse_hotkey_spec(self.backup_hotkey)
         if parsed_backup:
             b_mods, b_vk = parsed_backup
-            user32.RegisterHotKey(hwnd, HOTKEY_ID_BACKUP, b_mods, b_vk)
+            if not user32.RegisterHotKey(hwnd, HOTKEY_ID_BACKUP, b_mods, b_vk):
+                self.failed_hotkeys.append("capture")
         for hk_id, cmd in HOTKEY_ID_COMMANDS.items():
             parsed = parse_hotkey_spec(self.command_hotkeys.get(cmd, ""))
             if parsed and not user32.RegisterHotKey(hwnd, hk_id, parsed[0], parsed[1]):

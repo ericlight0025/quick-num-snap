@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
@@ -71,3 +72,29 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     except Exception as exc:
         logger.warning("讀取設定檔 %s 失敗，改用預設設定：%s", target, exc)
         return AppConfig()
+
+
+HOTKEY_FIELDS = ("backup_hotkey", "window_hotkey", "screen_hotkey", "repeat_region_hotkey", "delay_hotkey")
+
+
+def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
+    """寫回 config.json：只更新程式認得的欄位，使用者自己加的其他欄位原樣保留；先寫暫存檔再取代，失敗時原檔仍在。"""
+    target = config_path or DEFAULT_CONFIG_PATH
+    data: dict = {}
+    if target.exists():
+        try:
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError) as exc:
+            logger.warning("原本的設定檔 %s 無法讀取，將以目前設定覆寫：%s", target, exc)
+    data.update(config.to_dict())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False, suffix=".tmp") as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return target
