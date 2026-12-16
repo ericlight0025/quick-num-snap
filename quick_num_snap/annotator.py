@@ -8,8 +8,16 @@ from typing import Literal
 from PIL import Image, ImageDraw, ImageFont
 
 
-AnnotationKind = Literal["badge", "number", "pen", "highlighter"]
-ToolMode = Literal["badge", "pen", "highlighter"]
+AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic"]
+ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop"]
+
+# 以兩個端點（起點、終點）記錄的圖形圖層；與筆畫一樣存在 points，移動時整組平移。
+SHAPE_KINDS = ("rect", "ellipse", "arrow", "mosaic")
+POINT_KINDS = ("pen", "highlighter") + SHAPE_KINDS
+KNOWN_KINDS = ("badge", "number", "text") + POINT_KINDS
+# 裁切範圍以特殊項目存進圖層清單（舊版讀到時因沒有文字會直接略過，不影響舊版開檔）。
+CROP_KIND = "crop"
+SHAPE_DEFAULT_HEX = "#EF4444"
 
 PEN_DEFAULT_HEX = "#EF4444"
 HIGHLIGHTER_DEFAULT_HEX = "#FFEB3B"
@@ -78,11 +86,34 @@ def _point_to_segment_dist(px: float, py: float, ax: float, ay: float, bx: float
     return math.hypot(px - proj_x, py - proj_y)
 
 
-def stroke_width_for(kind: AnnotationKind, scale: float) -> float:
+def stroke_width_for(kind: str, scale: float) -> float:
     s = max(0.4, min(3.5, float(scale)))
     if kind == "highlighter":
         return max(10.0, 24.0 * s)
     return max(2.0, 4.2 * s)
+
+
+def mosaic_block_for(scale: float) -> int:
+    return max(4, int(round(10 * max(0.4, min(3.5, float(scale))))))
+
+
+def _bbox(points) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _arrow_geometry(ax: float, ay: float, bx: float, by: float, width: float):
+    """回傳 (線段終點, 箭頭三角形三點)。箭頭大小隨線寬放大，短箭頭自動縮小避免箭頭比線長。"""
+    length = math.hypot(bx - ax, by - ay)
+    if length < 1e-6:
+        return (bx, by), [(bx, by)] * 3
+    ux, uy = (bx - ax) / length, (by - ay) / length
+    head = min(max(12.0, width * 3.6), length * 0.6)
+    half = head * 0.55
+    hx, hy = bx - ux * head, by - uy * head
+    tri = [(bx, by), (hx - uy * half, hy + ux * half), (hx + uy * half, hy - ux * half)]
+    return (bx - ux * head * 0.7, by - uy * head * 0.7), tri
 
 
 @dataclass
@@ -98,6 +129,9 @@ class AnnotationItem:
 
     def is_stroke(self) -> bool:
         return self.kind in ("pen", "highlighter")
+
+    def has_points(self) -> bool:
+        return self.kind in POINT_KINDS
 
     def move_to(self, new_x: float, new_y: float) -> None:
         dx = new_x - self.x
@@ -136,7 +170,7 @@ class AnnotationItem:
     @classmethod
     def from_dict(cls, raw: dict) -> AnnotationItem:
         raw_kind = str(raw.get("kind", "number"))
-        if raw_kind in ("badge", "number", "pen", "highlighter"):
+        if raw_kind in KNOWN_KINDS:
             kind_val: AnnotationKind = raw_kind  # type: ignore[assignment]
         else:
             kind_val = "number"
@@ -158,7 +192,7 @@ class AnnotationItem:
             points=pts,
             color=str(raw["color"]) if raw.get("color") else None,
         )
-        if item.is_stroke() and item.points:
+        if item.has_points() and item.points:
             item.recompute_center_from_points()
         return item
 
@@ -343,12 +377,92 @@ def _render_stroke_sprite_cached(
     return colored
 
 
+@lru_cache(maxsize=128)
+def _render_shape_sprite_cached(
+    kind: str,
+    rel_points: tuple[tuple[float, float], ...],
+    scale_q: float,
+    hex_color: str,
+) -> Image.Image:
+    """2 倍超取樣渲染矩形框、圓形框與箭頭。圖片以兩端點外框中心為中心，四周留白對稱。"""
+    width = stroke_width_for("pen", scale_q)
+    (ax, ay), (bx, by) = rel_points[0], rel_points[-1]
+    extra = max(12.0, width * 3.6) * 0.6 if kind == "arrow" else 0.0
+    pad = math.ceil(width / 2.0 + extra + 3.0)
+    half_w = max(abs(ax), abs(bx)) + pad
+    half_h = max(abs(ay), abs(by)) + pad
+    out_w, out_h = max(4, int(math.ceil(half_w * 2))), max(4, int(math.ceil(half_h * 2)))
+    ss = 1 if out_w * out_h > 2_200_000 else 2
+    canvas = Image.new("RGBA", (out_w * ss, out_h * ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    rgb = _parse_hex_color(hex_color, fallback=(239, 68, 68))
+    fill = (*rgb, 255)
+    cx, cy = out_w * ss / 2.0, out_h * ss / 2.0
+
+    def at(px: float, py: float) -> tuple[float, float]:
+        return cx + px * ss, cy + py * ss
+
+    line_w = max(2, int(round(width * ss)))
+    if kind == "arrow":
+        end, tri = _arrow_geometry(ax, ay, bx, by, width)
+        draw.line([at(ax, ay), at(*end)], fill=fill, width=line_w)
+        r = line_w / 2.0
+        sx, sy = at(ax, ay)
+        draw.ellipse((sx - r, sy - r, sx + r, sy + r), fill=fill)
+        draw.polygon([at(*p) for p in tri], fill=fill)
+    else:
+        x0, y0 = at(min(ax, bx), min(ay, by))
+        x1, y1 = at(max(ax, bx), max(ay, by))
+        if kind == "ellipse":
+            draw.ellipse((x0, y0, x1, y1), outline=fill, width=line_w)
+        else:
+            draw.rounded_rectangle((x0, y0, x1, y1), radius=max(1, line_w // 2), outline=fill, width=line_w)
+    if ss > 1:
+        canvas = canvas.resize((out_w, out_h), Image.Resampling.LANCZOS)
+    return canvas
+
+
+_MOSAIC_CACHE: dict[tuple, tuple[Image.Image, Image.Image]] = {}
+
+
+def _render_mosaic_sprite(item: AnnotationItem, base: Image.Image | None) -> Image.Image:
+    """依底圖該範圍產生馬賽克。沒有底圖時回傳同尺寸的透明圖，供點選判定與外框使用。"""
+    x0, y0, x1, y1 = _bbox(item.points or [(item.x, item.y)])
+    w, h = max(1, int(round(x1 - x0))), max(1, int(round(y1 - y0)))
+    if base is None:
+        return Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    left, top = int(round(item.x - w / 2.0)), int(round(item.y - h / 2.0))
+    block = mosaic_block_for(item.scale)
+    key = (id(base), left, top, w, h, block)
+    cached = _MOSAIC_CACHE.get(key)
+    if cached is not None and cached[0] is base:
+        return cached[1]
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    box = (max(0, left), max(0, top), min(base.width, left + w), min(base.height, top + h))
+    if box[2] > box[0] and box[3] > box[1]:
+        region = base.crop(box).convert("RGB")
+        small = region.resize((max(1, math.ceil(region.width / block)), max(1, math.ceil(region.height / block))),
+                              Image.Resampling.BOX)
+        out.paste(small.resize(region.size, Image.Resampling.NEAREST).convert("RGBA"), (box[0] - left, box[1] - top))
+    if len(_MOSAIC_CACHE) >= 64:
+        _MOSAIC_CACHE.clear()
+    _MOSAIC_CACHE[key] = (base, out)
+    return out
+
+
 def get_item_sprite(
     item: AnnotationItem,
     hex_color: str = "#E53935",
     active_typing: bool = False,
+    base: Image.Image | None = None,
 ) -> Image.Image:
     scale_q = round(max(0.4, min(3.5, item.scale)), 2)
+    if item.kind == "mosaic":
+        return _render_mosaic_sprite(item, base)
+    if item.kind in ("rect", "ellipse", "arrow"):
+        pts = item.points or [(item.x, item.y)]
+        rel_pts = tuple((round(px - item.x, 1), round(py - item.y, 1)) for px, py in (pts[0], pts[-1]))
+        return _render_shape_sprite_cached(item.kind, rel_pts, scale_q, item.color or SHAPE_DEFAULT_HEX)
     if item.kind == "badge":
         return render_badge_sprite(item.text, scale_q=scale_q, hex_color=item.color or hex_color)
     if item.kind in ("pen", "highlighter"):
@@ -374,6 +488,10 @@ class AnnotationSession:
         self.items: list[AnnotationItem] = []
         self.current_scale: float = max(0.5, min(3.0, default_scale))
         self.badge_color: str = badge_color
+        # 裁切範圍 (x0, y0, x1, y1)，圖片座標；None 代表不裁切。原圖保留，隨時可改或復原。
+        self.crop: tuple[int, int, int, int] | None = None
+        # 畫面顯示馬賽克時取樣的底圖（輸出時以 render_onto_image 收到的底圖為準）。
+        self.base_image: Image.Image | None = None
 
     def next_badge_number(self) -> int:
         used = {item.badge_num for item in self.items if item.kind == "badge" and item.badge_num is not None}
@@ -438,10 +556,74 @@ class AnnotationSession:
         self.items.append(item)
         return item
 
+    def add_shape(
+        self,
+        kind: Literal["rect", "ellipse", "arrow", "mosaic"],
+        start: tuple[float, float],
+        end: tuple[float, float],
+        scale: float | None = None,
+        color: str | None = None,
+    ) -> AnnotationItem | None:
+        if kind not in SHAPE_KINDS:
+            return None
+        if kind == "mosaic":  # 馬賽克對齊整數像素，畫面與輸出取樣位置一致
+            (ax, ay), (bx, by) = start, end
+            start = (float(round(min(ax, bx))), float(round(min(ay, by))))
+            end = (float(round(max(ax, bx))), float(round(max(ay, by))))
+        pts = [(round(float(start[0]), 1), round(float(start[1]), 1)), (round(float(end[0]), 1), round(float(end[1]), 1))]
+        item = AnnotationItem(
+            kind=kind,
+            scale=scale if scale is not None else self.current_scale,
+            points=pts,
+            color=None if kind == "mosaic" else (color or SHAPE_DEFAULT_HEX),
+        )
+        item.recompute_center_from_points()
+        self.items.append(item)
+        return item
+
+    def add_text(self, text: str, x: float, y: float, scale: float | None = None) -> AnnotationItem | None:
+        cleaned = " ".join(str(text).split())
+        if not cleaned:
+            return None
+        item = AnnotationItem(kind="text", text=cleaned, x=x, y=y,
+                              scale=scale if scale is not None else self.current_scale)
+        self.items.append(item)
+        return item
+
+    def set_crop(self, rect: tuple[float, float, float, float] | None, max_w: float, max_h: float) -> None:
+        if rect is None:
+            self.crop = None
+            return
+        x0, y0, x1, y1 = rect
+        x0, x1 = sorted((int(round(max(0.0, min(max_w, x0)))), int(round(max(0.0, min(max_w, x1))))))
+        y0, y1 = sorted((int(round(max(0.0, min(max_h, y0)))), int(round(max(0.0, min(max_h, y1))))))
+        self.crop = (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
     def hit_test(self, x: float, y: float) -> int | None:
         """由最上層往下層檢查滑鼠是否點在既有圖層上（筆畫採精準線段距離判定，不誤判中空圓圈內部）。"""
         for idx in reversed(self.ordered_indices_for_render()):
             item = self.items[idx]
+            if item.kind in ("rect", "ellipse", "arrow"):
+                pts = item.points or [(item.x, item.y)]
+                tol = stroke_width_for("pen", item.scale) / 2.0 + 5.0
+                (ax, ay), (bx, by) = pts[0], pts[-1]
+                if item.kind == "arrow":
+                    if _point_to_segment_dist(x, y, ax, ay, bx, by) <= tol + 4.0:
+                        return idx
+                    continue
+                x0, y0, x1, y1 = min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
+                if item.kind == "rect":
+                    inside_outer = x0 - tol <= x <= x1 + tol and y0 - tol <= y <= y1 + tol
+                    inside_inner = x0 + tol < x < x1 - tol and y0 + tol < y < y1 - tol
+                    if inside_outer and not inside_inner:
+                        return idx
+                    continue
+                rx, ry = max(1.0, (x1 - x0) / 2.0), max(1.0, (y1 - y0) / 2.0)
+                cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+                r = math.hypot((x - cx) / rx, (y - cy) / ry)
+                if abs(r - 1.0) * min(rx, ry) <= tol or (r <= 1.0 and min(rx, ry) <= tol):
+                    return idx
+                continue
             if item.is_stroke():
                 pts = item.points or [(item.x, item.y)]
                 tol = stroke_width_for(item.kind, item.scale) / 2.0 + 5.0
@@ -472,7 +654,7 @@ class AnnotationSession:
         return None
 
     def clear_all(self) -> None:
-        self.items.clear()
+        self.items.clear()  # 裁切不是標註，清空標註時保留
 
     def adjust_scale(self, delta_steps: int, target_index: int | None = None) -> float:
         step = 0.12 * (1 if delta_steps > 0 else -1)
@@ -503,32 +685,57 @@ class AnnotationSession:
         return True
 
     def to_list(self) -> list[dict]:
-        return [item.to_dict() for item in self.items]
+        out = [item.to_dict() for item in self.items]
+        if self.crop is not None:
+            x0, y0, x1, y1 = self.crop
+            out.append({"kind": CROP_KIND, "text": "", "points": [[x0, y0], [x1, y1]]})
+        return out
 
     def load_list(self, raw_items: list[dict]) -> None:
         self.items = []
+        self.crop = None
         for raw in raw_items or []:
             if not isinstance(raw, dict):
                 continue
             kind = str(raw.get("kind", ""))
-            if kind in ("pen", "highlighter") and raw.get("points"):
-                self.items.append(AnnotationItem.from_dict(raw))
+            if kind == CROP_KIND:
+                self.crop = _parse_crop(raw.get("points"))
+            elif kind in POINT_KINDS:
+                pts = raw.get("points")
+                if isinstance(pts, list) and pts and (kind not in SHAPE_KINDS or len(pts) >= 2):
+                    self.items.append(AnnotationItem.from_dict(raw))
             elif str(raw.get("text", "")).strip():
                 self.items.append(AnnotationItem.from_dict(raw))
 
     def ordered_indices_for_render(self) -> list[int]:
-        """螢光筆固定渲染於最底層（不遮蓋紅筆與序號章文字），其餘依繪製先後疊加。"""
+        """馬賽克最底層、螢光筆其次（不遮蓋紅筆與序號章文字），其餘依繪製先後疊加。"""
+        mosaic = [i for i, it in enumerate(self.items) if it.kind == "mosaic"]
         hl = [i for i, it in enumerate(self.items) if it.kind == "highlighter"]
-        fg = [i for i, it in enumerate(self.items) if it.kind != "highlighter"]
-        return hl + fg
+        fg = [i for i, it in enumerate(self.items) if it.kind not in ("highlighter", "mosaic")]
+        return mosaic + hl + fg
 
     def render_onto_image(self, base_image: Image.Image) -> Image.Image:
-        """將所有螢光筆、紅筆與標號高品質合成到原始擷圖上，回傳最終 RGB 圖檔。"""
+        """將馬賽克、螢光筆、紅筆、圖形與標號合成到原始擷圖上，再套用裁切，回傳最終 RGB 圖檔。"""
         rgba = base_image.convert("RGBA")
         for idx in self.ordered_indices_for_render():
             item = self.items[idx]
-            sprite = get_item_sprite(item, hex_color=self.badge_color, active_typing=False)
+            sprite = get_item_sprite(item, hex_color=self.badge_color, active_typing=False, base=base_image)
             px = int(round(item.x - sprite.width / 2.0))
             py = int(round(item.y - sprite.height / 2.0))
             rgba.alpha_composite(sprite, dest=(px, py))
+        if self.crop is not None:
+            x0, y0, x1, y1 = self.crop
+            box = (max(0, x0), max(0, y0), min(rgba.width, x1), min(rgba.height, y1))
+            if box[2] > box[0] and box[3] > box[1]:
+                rgba = rgba.crop(box)
         return rgba.convert("RGB")
+
+
+def _parse_crop(raw) -> tuple[int, int, int, int] | None:
+    try:
+        (ax, ay), (bx, by) = raw[0][:2], raw[-1][:2]
+        x0, x1 = sorted((int(round(float(ax))), int(round(float(bx)))))
+        y0, y1 = sorted((int(round(float(ay))), int(round(float(by)))))
+    except (TypeError, ValueError, IndexError):
+        return None
+    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
