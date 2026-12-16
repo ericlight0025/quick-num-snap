@@ -219,13 +219,13 @@ def enable_per_monitor_dpi_awareness() -> None:
     """開啟 Windows Per-Monitor DPI Awareness V2，確保雙螢幕與 125%/150%/200% 縮放 1:1 不偏移。"""
     try:
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        return
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
     except Exception:
         pass
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        return
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return
     except Exception:
         pass
     try:
@@ -263,6 +263,27 @@ def grab_virtual_screen() -> tuple[Image.Image, tuple[int, int, int, int]]:
     except TypeError:
         img = ImageGrab.grab()
     return img.convert("RGB"), rect
+
+
+def monitor_bounds(x: int, y: int, desktop: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """回傳最接近指定實體像素的螢幕範圍，並裁到目前的虛擬桌面。"""
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+                    ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+    handle = user32.MonitorFromPoint(wintypes.POINT(x, y), 2)
+    info = MonitorInfo(ctypes.sizeof(MonitorInfo))
+    if handle and user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+        rect = info.monitor
+        l, t = max(desktop[0], rect.left), max(desktop[1], rect.top)
+        r, b = min(desktop[2], rect.right), min(desktop[3], rect.bottom)
+        if r > l and b > t:
+            return l, t, r, b
+    return desktop
 
 
 def set_ime_enabled(hwnd: int, enabled: bool) -> None:
@@ -363,7 +384,10 @@ class SingleInstanceMutex:
         self.name = name
         ctypes.set_last_error(0)
         self.handle = _kernel32_err.CreateMutexW(None, False, name)
-        self.already_running = (ctypes.get_last_error() == ERROR_ALREADY_EXISTS)
+        error = ctypes.get_last_error()
+        if not self.handle:
+            raise ctypes.WinError(error)
+        self.already_running = error == ERROR_ALREADY_EXISTS
 
     def close(self) -> None:
         if self.handle:
@@ -374,9 +398,34 @@ class SingleInstanceMutex:
 def signal_existing_instance_capture(window_title: str = "QuickNumSnap_TrayHost_v1") -> bool:
     hwnd = user32.FindWindowW("QuickNumSnapTrayWndClass", window_title)
     if hwnd:
-        user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0)
-        return True
+        return bool(user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0))
     return False
+
+
+def _resident_has_editor(hwnd: int) -> bool:
+    """舊版不會回報編輯狀態。只要同程序有標註或編輯視窗，就不代替使用者結束。"""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    if not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+        return True
+    found = False
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, LPARAM)
+
+    @callback
+    def check(other, _):
+        nonlocal found
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(other, ctypes.byref(owner))
+        if owner.value == pid.value and other != hwnd:
+            title = ctypes.create_unicode_buffer(128)
+            user32.GetWindowTextW(wintypes.HWND(other), title, len(title))
+            # 常駐版按 X 只會隱藏編輯器，仍可能留著打到一半的數字。
+            if user32.IsWindowVisible(wintypes.HWND(other)) or title.value == "Quick Num Snap":
+                found = True
+                return False
+        return True
+
+    return not user32.EnumWindows(check, 0) or found
 
 
 def replace_older_instance(
@@ -398,20 +447,22 @@ def replace_older_instance(
     if not answered or running_version.value >= my_version:
         return False
 
-    user32.PostMessageW(hwnd, WM_COMMAND, ID_TRAY_EXIT, 0)
+    if _resident_has_editor(hwnd):
+        raise RuntimeError("舊版仍有編輯或擷圖視窗。請先儲存，從系統匣結束舊版，再開啟新版。")
+    if not user32.PostMessageW(hwnd, WM_COMMAND, ID_TRAY_EXIT, 0):
+        raise RuntimeError("無法通知舊版結束，請確認兩個程式的執行權限。")
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         if not user32.FindWindowW("QuickNumSnapTrayWndClass", window_title):
             return True
         time.sleep(0.05)
-    return False
+    raise RuntimeError("等候舊版結束逾時，請稍後再試。")
 
 
 def signal_existing_instance_history(window_title: str = "QuickNumSnap_TrayHost_v1") -> bool:
     hwnd = user32.FindWindowW("QuickNumSnapTrayWndClass", window_title)
     if hwnd:
-        user32.PostMessageW(hwnd, WM_OPEN_HISTORY, 0, 0)
-        return True
+        return bool(user32.PostMessageW(hwnd, WM_OPEN_HISTORY, 0, 0))
     return False
 
 
@@ -607,6 +658,30 @@ def parse_hotkey_spec(spec: str) -> tuple[int, int] | None:
     return None
 
 
+class _PrintScreenState:
+    """只在 PrintScreen 事件更新狀態。持續的自動重複會刷新時間，漏收放開事件可自行恢復。"""
+
+    def __init__(self) -> None:
+        self.last_down: int | None = None
+
+    def handle(self, hwnd: int, message: int, timestamp: int) -> bool:
+        if message in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            # 鍵盤事件時間為 32 位元毫秒，跨越回捲點仍可正確計算。
+            if self.last_down is not None and ((timestamp - self.last_down) & 0xFFFFFFFF) <= 1500:
+                self.last_down = timestamp
+                return True
+            self.last_down = None
+            if any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in VK_MODIFIERS):
+                return False
+            if user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0):
+                self.last_down = timestamp
+                return True
+        elif self.last_down is not None:
+            self.last_down = None
+            return True
+        return False
+
+
 class Win32TrayAndHotkeyHost:
     """獨立 Win32 訊息執行緒：負責常駐右下角系統匣與全域 PrintScreen 熱鍵攔截。"""
 
@@ -784,23 +859,13 @@ class Win32TrayAndHotkeyHost:
         # 熱鍵仍一併註冊，涵蓋 Hook 收不到按鍵的情況（例如前景是系統管理員視窗）。
         if self.use_print_screen:
             ok_prtsc = bool(user32.RegisterHotKey(hwnd, HOTKEY_ID_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT))
-            prtsc_held = False
+            state = _PrintScreenState()
 
             def _ll_kb_proc(n_code: int, wparam: int, lparam: int) -> int:
-                nonlocal prtsc_held
                 if n_code >= 0:
-                    kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                    if kb.vkCode == VK_SNAPSHOT:
-                        if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                            # Alt／Ctrl／Shift／Win＋PrintScreen 保留給系統原本的功能
-                            if prtsc_held or not any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in VK_MODIFIERS):
-                                if not prtsc_held:
-                                    prtsc_held = True
-                                    user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0)
-                                return 1
-                        elif prtsc_held:
-                            prtsc_held = False
-                            return 1
+                    kb = KBDLLHOOKSTRUCT.from_address(lparam)
+                    if kb.vkCode == VK_SNAPSHOT and state.handle(hwnd, wparam, kb.time):
+                        return 1
                 return user32.CallNextHookEx(self._hook_handle, n_code, wparam, lparam)
 
             self._hookproc_ref = HOOKPROC(_ll_kb_proc)

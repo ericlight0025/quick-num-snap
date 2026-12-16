@@ -165,6 +165,12 @@ class HistoryWindow:
         self.bring_to_front()
 
     def notify_ocr_updated(self, txt_path: Path, new_text: str) -> None:
+        # 背景執行緒寫完後，排隊的 Tk 通知可能落後於使用者的下一次儲存。
+        try:
+            if txt_path.read_text(encoding="utf-8").strip() != new_text.strip():
+                return
+        except OSError:
+            return
         for idx, cap in enumerate(self.captures):
             if cap.txt_path.resolve() == txt_path.resolve():
                 untouched = self.text_box.get("1.0", "end-1c").strip() == cap.text.strip()
@@ -627,6 +633,12 @@ class HistoryWindow:
         ).pack(side="left")
 
         def _confirm() -> None:
+            # 全域熱鍵與 --history 訊息不受 Tk 的 grab_set 限制。
+            idx = self._selected_capture_idx
+            if idx is None or idx >= len(self.captures) or self.captures[idx] is not cap:
+                _cancel()
+                self._flash_status("目前擷圖已變更，請重新選取後改名", is_error=True)
+                return
             raw_new = name_var.get().strip()
             try:
                 updated = rename_capture(cap, raw_new)
@@ -635,8 +647,7 @@ class HistoryWindow:
                 entry.focus_set()
                 return
 
-            assert self._selected_capture_idx is not None
-            self.captures[self._selected_capture_idx] = updated
+            self.captures[idx] = updated
             self._rebuild_listbox_labels_preserve_selection()
             self._update_file_meta_label(updated)
             dlg.destroy()
@@ -892,7 +903,7 @@ class HistoryWindow:
     def flush_pending_edits(self) -> None:
         """離開目前這張圖之前，先存下打到一半的數字與尚未儲存的文字修改。"""
         if self._typing_text:
-            self._commit_typing_in_editor()
+            self._commit_typing_in_editor(sync_clipboard=False)
         self._auto_save_text_quietly()
 
     def _on_card_click(self, idx: int) -> None:
@@ -950,6 +961,10 @@ class HistoryWindow:
             self._session.clear_all()
             self._flash_status(f"載入失敗: {exc}", is_error=True)
 
+        self._active_stroke_raw.clear()
+        self._active_stroke_preview.clear()
+        self._drag_moved = False
+        self._pan_drag_start = None
         self._undo_stack.clear()
         self._hover_layer_idx = None
         self._selected_layer_idx = len(self._session.items) - 1 if self._session.items else None
@@ -1186,6 +1201,8 @@ class HistoryWindow:
     def _set_tool_mode(self, mode: ToolMode) -> None:
         if self._typing_text:
             self._commit_typing_in_editor()
+        if self._dragging_layer_idx is not None:
+            self._finish_layer_drag()
         self._tool_mode = mode
         self._active_stroke_raw.clear()  # 畫到一半切換工具：放棄未完成的筆畫
         self._active_stroke_preview.clear()
@@ -1223,15 +1240,17 @@ class HistoryWindow:
         if len(self._undo_stack) > 50:
             self._undo_stack.pop(0)
 
-    def _persist_layers_and_sync_clipboard(self, msg: str = "已更新圖層並同步剪貼簿") -> None:
+    def _persist_layers_and_sync_clipboard(self, msg: str = "已更新圖層並同步剪貼簿", *, sync_clipboard: bool = True) -> None:
         if self._selected_capture_idx is None or self._base_img is None:
             return
         cap = self.captures[self._selected_capture_idx]
         final_img = save_updated_capture_layers(cap, self._base_img, self._session)
         self._invalidate_thumb_cache_for(cap.png_path)
         self._rebuild_listbox_labels_preserve_selection()
-        copied = copy_image_to_clipboard(final_img)
         self._update_file_meta_label(cap)
+        if not sync_clipboard:
+            return
+        copied = copy_image_to_clipboard(final_img)
         if copied:
             self._flash_status(msg, is_error=False)
         else:
@@ -1398,6 +1417,9 @@ class HistoryWindow:
             tool_name = "螢光筆" if self._tool_mode == "highlighter" else "紅筆"
             self._persist_layers_and_sync_clipboard(f"已新增{tool_name}標記並同步剪貼簿")
             return
+        self._finish_layer_drag()
+
+    def _finish_layer_drag(self) -> None:
         if self._dragging_layer_idx is not None:
             moved = self._drag_moved
             self._dragging_layer_idx = None
@@ -1562,7 +1584,7 @@ class HistoryWindow:
 
         return None
 
-    def _commit_typing_in_editor(self) -> None:
+    def _commit_typing_in_editor(self, *, sync_clipboard: bool = True) -> None:
         if not self._typing_text or self._base_img is None:
             return
         txt_val = self._typing_text
@@ -1573,9 +1595,17 @@ class HistoryWindow:
         if added is not None:
             self._selected_layer_idx = len(self._session.items) - 1
         self._redraw_editor_canvas()
-        self._persist_layers_and_sync_clipboard(f"已標上數字「{txt_val}」並同步剪貼簿")
+        self._persist_layers_and_sync_clipboard("已標上數字並同步剪貼簿", sync_clipboard=sync_clipboard)
 
     def _undo_layer_edit(self) -> None:
+        if self._active_stroke_raw:
+            self._active_stroke_raw.clear()
+            self._active_stroke_preview.clear()
+            self.editor_canvas.delete("live_stroke")
+            return
+        self._dragging_layer_idx = None
+        self._drag_moved = False
+        self._hover_layer_idx = None
         if self._typing_text:
             self._typing_text = ""
             self._redraw_editor_canvas()
@@ -1586,11 +1616,6 @@ class HistoryWindow:
             self._selected_layer_idx = len(self._session.items) - 1 if self._session.items else None
             self._redraw_editor_canvas()
             self._persist_layers_and_sync_clipboard("已復原圖層變更")
-        elif self._session.items:
-            self._session.undo_last()
-            self._selected_layer_idx = len(self._session.items) - 1 if self._session.items else None
-            self._redraw_editor_canvas()
-            self._persist_layers_and_sync_clipboard("已移除最後一個標號")
         self.editor_canvas.focus_set()
 
     def _clear_all_layers(self) -> None:

@@ -19,12 +19,13 @@ from .annotator import (
 from .config import AppConfig
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
-from .storage import SavedCapture, current_txt_path, save_capture_pair, update_capture_text
+from .storage import PendingText, SavedCapture, finish_pending_text, pending_text, save_capture_pair, update_capture_text
 from .win32_bridge import (
     copy_image_to_clipboard,
     copy_text_to_clipboard,
     get_system_dpi_scale,
     grab_virtual_screen,
+    monitor_bounds,
     set_ime_enabled,
 )
 
@@ -65,25 +66,21 @@ class OcrSaveCoordinator:
         self.ocr_done: bool = not ocr_enabled
         self.ocr_text: str = ""
         self.user_edited: bool = False
-        self.pending_txt_path: Path | None = None
+        self._pending: PendingText | None = None
 
     def mark_user_edited(self) -> None:
         with self._lock:
-            if self.ocr_done:
-                self.user_edited = True
+            self.user_edited = True
 
     def is_done(self) -> bool:
         with self._lock:
             return self.ocr_done
 
-    def snapshot_for_save(self, widget_text: str) -> str:
-        """寫檔前取得當下可用文字；若 OCR 尚未完成先回傳空字串，待寫檔後由 bind_saved_path_or_flush 原子收斂。"""
+    def snapshot_for_save(self, widget_text: str | None) -> str:
         with self._lock:
-            if not self.ocr_done:
-                return ""
-            if self.user_edited:
+            if self.user_edited or (self.ocr_done and widget_text is not None):
                 return (widget_text or "").strip()
-            return (widget_text or "").strip() if widget_text is not None else self.ocr_text.strip()
+            return self.ocr_text.strip() if self.ocr_done else ""
 
     def bind_saved_path_or_flush(
         self,
@@ -91,41 +88,27 @@ class OcrSaveCoordinator:
         initially_written_text: str,
         widget_text: str | None,
     ) -> tuple[bool, str]:
-        """
-        圖片與初始 .txt 落盤後呼叫：
-        - 若此時 OCR 仍未完成：在鎖內登記 pending_txt_path，保證稍後完成的 OCR 執行緒一定會補寫。
-        - 若在寫圖期間 OCR 已搶先完成：在鎖內立即取出 ocr_text 並補寫至 txt_path，回傳 (True, final_text)。
-        """
-        need_flush = False
-        final_text = initially_written_text
+        """優先保留手動文字。若 OCR 還在執行，將工作綁定到此份檔案。"""
         with self._lock:
-            if not self.ocr_done:
-                self.pending_txt_path = txt_path
+            if self.user_edited:
+                final_text = widget_text.strip() if widget_text is not None else initially_written_text
+            elif not self.ocr_done:
+                self._pending = pending_text(txt_path)
                 return False, initially_written_text
-
-            if self.user_edited and widget_text is not None:
-                final_text = widget_text.strip()
             else:
                 final_text = self.ocr_text.strip()
-            need_flush = (final_text != initially_written_text)
+            need_flush = final_text != initially_written_text
 
         if need_flush:
             update_capture_text(txt_path, final_text)
         return need_flush, final_text
 
     def on_ocr_completed(self, recognized_text: str) -> Path | None:
-        """OCR 執行緒完成時呼叫；若儲存已完成並登記 pending_txt_path，立即補寫並回傳該路徑。"""
-        cleaned = (recognized_text or "").strip()
-        target_path: Path | None = None
         with self._lock:
             self.ocr_done = True
-            self.ocr_text = cleaned
-            target_path = self.pending_txt_path
-
-        if target_path is not None:
-            target_path = current_txt_path(target_path)
-            update_capture_text(target_path, cleaned)
-        return target_path
+            self.ocr_text = (recognized_text or "").strip()
+            ticket, self._pending = self._pending, None
+        return finish_pending_text(ticket, self.ocr_text) if ticket else None
 
 
 class CaptureOverlay:
@@ -185,6 +168,7 @@ class CaptureOverlay:
         # 執行緒安全 OCR 狀態協調器
         self._ocr_coord = OcrSaveCoordinator(ocr_enabled=config.ocr_enabled)
         self._ui_applied_ocr = False
+        self._ocr_displayed = ""
 
         self._dim_tk: ImageTk.PhotoImage | None = None
         self._live_crop_tk: ImageTk.PhotoImage | None = None
@@ -492,18 +476,22 @@ class CaptureOverlay:
         min_w = int(880 * s)
         max_w = int(1320 * s)
         margin = int(18 * s)
-        panel_w = min(self.vw - margin * 2, max(min_w, min(max_w, region_w)))
-        panel_h = min(int(305 * s), max(int(248 * s), self.vh // 4))
-
-        px = max(margin, min(x1, self.vw - panel_w - margin))
+        # 虛擬桌面可能有實體螢幕覆蓋不到的空洞。工具列以框選中心所在螢幕為界。
+        left, top, right, bottom = monitor_bounds(
+            self.vx + (x1 + x2) // 2, self.vy + (y1 + y2) // 2,
+            (self.vx, self.vy, self.vx + self.vw, self.vy + self.vh),
+        )
+        left, top, right, bottom = left - self.vx, top - self.vy, right - self.vx, bottom - self.vy
+        panel_w = min(right - left - margin * 2, max(min_w, min(max_w, region_w)))
+        panel_h = min(bottom - top - margin * 2, int(305 * s), max(int(248 * s), (bottom - top) // 4))
+        px = max(left + margin, min(x1, right - panel_w - margin))
         gap = int(14 * s)
-        if y2 + gap + panel_h <= self.vh - margin:
+        if top + margin <= y2 + gap <= bottom - margin - panel_h:
             py = y2 + gap
-        elif y1 - gap - panel_h >= margin:
+        elif top + margin <= y1 - gap - panel_h <= bottom - margin - panel_h:
             py = y1 - gap - panel_h
         else:
-            px = max(margin, (self.vw - panel_w) // 2)
-            py = max(margin, self.vh - panel_h - int(24 * s))
+            py = bottom - panel_h - margin
 
         panel = tk.Frame(
             self.canvas,
@@ -688,8 +676,9 @@ class CaptureOverlay:
         )
         txt.pack(side="left", fill="both", expand=True)
         scrollbar.configure(command=txt.yview)
-        txt.insert("1.0", "正在辨識圖片內的文字...")
-        txt.bind("<KeyRelease>", self._on_text_widget_edited)
+        # 進度由狀態列顯示，文字框隨時可輸入。貼上、注音選字也可能沒有 KeyRelease。
+        txt.edit_modified(False)
+        txt.bind("<<Modified>>", self._on_text_widget_edited)
         txt.bind("<Control-Return>", lambda e: (self._finish_and_save(), "break")[1])
         self._ocr_text_widget = txt
 
@@ -721,8 +710,9 @@ class CaptureOverlay:
         self._panel_drag_offset = None
         self.canvas.focus_set()
 
-    def _on_text_widget_edited(self, _event: tk.Event) -> None:
-        if self._ui_applied_ocr:
+    def _on_text_widget_edited(self, _event: tk.Event | None) -> None:
+        widget = self._ocr_text_widget
+        if widget is not None and widget.get("1.0", "end-1c") != self._ocr_displayed:
             self._ocr_coord.mark_user_edited()
 
     def _on_ocr_finished_threadsafe(self, outcome: OcrOutcome) -> None:
@@ -748,6 +738,7 @@ class CaptureOverlay:
     def _apply_ocr_to_ui(self, outcome: OcrOutcome) -> None:
         if self._closed:
             return
+        self._on_text_widget_edited(None)
         self._ui_applied_ocr = True
         if self._status_lbl is not None:
             self._status_lbl.configure(fg="#93C5FD")
@@ -770,12 +761,16 @@ class CaptureOverlay:
     def _set_ocr_box_text(self, value: str) -> None:
         if self._ocr_text_widget is None:
             return
+        self._ocr_displayed = value
         self._ocr_text_widget.delete("1.0", "end")
         if value:
             self._ocr_text_widget.insert("1.0", value)
+        self._ocr_text_widget.edit_reset()
+        self._ocr_text_widget.edit_modified(False)
 
     def _read_widget_text_if_applied(self) -> str | None:
-        if self._ocr_text_widget is not None and self._ui_applied_ocr:
+        self._on_text_widget_edited(None)
+        if self._ocr_text_widget is not None and (self._ui_applied_ocr or self._ocr_coord.user_edited):
             return self._ocr_text_widget.get("1.0", "end-1c").strip()
         return None
 
@@ -798,6 +793,7 @@ class CaptureOverlay:
     def _set_tool_mode(self, mode: ToolMode) -> None:
         if self._typing_text:
             self._commit_typing_buffer()
+        self._dragging_item_idx = None
         self._tool_mode = mode
         self._active_stroke_raw.clear()  # 畫到一半切換工具：放棄未完成的筆畫
         self._active_stroke_preview.clear()
@@ -1023,7 +1019,11 @@ class CaptureOverlay:
         self._update_hint_bar()
 
     def _undo_action(self) -> None:
-        if self._typing_text:
+        if self._active_stroke_raw:
+            self._active_stroke_raw.clear()
+            self._active_stroke_preview.clear()
+            self.canvas.delete("live_stroke")
+        elif self._typing_text:
             self._typing_text = ""
         elif self._undo_stack:
             self.session.load_list(self._undo_stack.pop())
@@ -1059,8 +1059,12 @@ class CaptureOverlay:
         dlg.configure(bg="#2E3A52")
 
         dw, dh = int(440 * s), int(120 * s)
-        dx = self.vx + (self.vw - dw) // 2
-        dy = self.vy + (self.vh - dh) // 3
+        left, top, right, bottom = monitor_bounds(
+            self.vx + self._mouse_pos[0], self.vy + self._mouse_pos[1],
+            (self.vx, self.vy, self.vx + self.vw, self.vy + self.vh),
+        )
+        dx = left + (right - left - dw) // 2
+        dy = top + (bottom - top - dh) // 3
         dlg.geometry(f"{dw}x{dh}+{dx}+{dy}")
 
         wrap = tk.Frame(dlg, bg="#151A25", padx=int(18 * s), pady=int(14 * s))
@@ -1192,7 +1196,7 @@ class CaptureOverlay:
             return
 
         widget_text = self._read_widget_text_if_applied()
-        initial_text = self._ocr_coord.snapshot_for_save(widget_text or "")
+        initial_text = self._ocr_coord.snapshot_for_save(widget_text)
 
         temp_dir = self.config.resolved_temp_dir()
         saved = save_capture_pair(

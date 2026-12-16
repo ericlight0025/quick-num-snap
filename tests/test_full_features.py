@@ -263,6 +263,30 @@ class TestOverlayFeatures(UiTestCase):
         self.assertEqual(self.results[0].saved.txt_path.read_text(encoding="utf-8"), "訂單 12500 已付")
 
 
+    def test_user_typing_before_ocr_is_preserved_without_key_release(self):
+        self.cfg.ocr_enabled = True
+        worker = WindowsOcrWorker()
+        with patch.object(worker, "recognize_async") as recognize:
+            ov = self.open(worker=worker)
+        ov._ocr_text_widget.insert("1.0", "手動輸入")
+        recognize.call_args.args[1](OcrOutcome(True, "機器辨識", 2, 1))
+        self.root.update()
+        self.assertEqual(ov._ocr_text_widget.get("1.0", "end-1c"), "手動輸入")
+        ov._finish_and_save()
+        self.assertEqual(self.results[0].saved.txt_path.read_text(encoding="utf-8"), "手動輸入")
+
+    def test_panel_stays_on_shorter_secondary_monitor(self):
+        ov = self.open(select=False)
+        ov.vw, ov.vh, ov.ui_scale = 5760, 2160, 1.5
+        with patch("quick_num_snap.capture_overlay.monitor_bounds", return_value=(3840, 0, 5760, 1080)):
+            ov._build_bottom_panel(3900, 500, 4100, 1070)
+        x, y = ov.canvas.coords(ov._panel_window_id)
+        self.assertGreaterEqual(x, 3840)
+        self.assertGreaterEqual(y, 0)
+        self.assertLessEqual(y + int(ov.canvas.itemcget(ov._panel_window_id, "height")), 1080)
+        ov._cancel()
+
+
 @unittest.skipUnless(sys.platform == "win32", "需要 Windows 輸入法 API")
 class TestImeOnWindows(UiTestCase):
     """直接問 Windows：目前取得鍵盤焦點的視窗到底有沒有掛著輸入法。"""
@@ -489,6 +513,44 @@ class TestEditorFeatures(UiTestCase):
         app._quit_app()
         app._cleanup()
         self.assertEqual((self.dir / "cap.txt").read_text(encoding="utf-8"), "原文補充")
+
+
+    def test_stale_rename_dialog_cannot_overwrite_another_capture(self):
+        hw = self.open(("甲", "乙"))
+        hw._on_card_click(1)
+        hw._prompt_rename()
+        dlg = next(w for w in hw.win.winfo_children() if isinstance(w, tk.Toplevel))
+        entry = TestOverlayFeatures.find(dlg, tk.Entry)
+        entry.delete(0, "end")
+        entry.insert(0, "新圖")
+        hw.focus_and_select()
+        self.key(entry, "Return")
+        hw.flush_pending_edits()
+        self.assertEqual({c.stem: c.text for c in list_recent_captures(self.dir)}, {"cap0": "甲", "cap1": "乙"})
+
+    def test_flush_never_replaces_clipboard_with_previous_image(self):
+        hw = self.open()
+        self.key(self.c, "4", "2")
+        hw.flush_pending_edits()
+        self.assertEqual(self.on_disk(), ["42"])
+        self.assertEqual(self.images, [])
+
+    def test_undo_during_stroke_or_drag_and_after_reload(self):
+        hw = self.open()
+        self.click(self.c, *self.at(120, 100))
+        hw.refresh_list()
+        self.key(self.c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["1"])
+        for mode in ("p", "b"):
+            self.key(self.c, mode)
+            x, y = map(int, self.at(120, 100))
+            self.c.event_generate("<ButtonPress-1>", x=x, y=y)
+            self.c.event_generate("<B1-Motion>", x=x + 20, y=y, state=BUTTON1)
+            self.key(self.c, "z", state=CTRL)
+            self.c.event_generate("<B1-Motion>", x=x + 40, y=y, state=BUTTON1)
+            self.c.event_generate("<ButtonRelease-1>", x=x + 40, y=y, state=BUTTON1)
+            self.assertEqual(self.on_disk(), ["1"])
+            self.assertAlmostEqual(hw._session.items[0].x, 120, delta=2)
 
 
 if __name__ == "__main__":
