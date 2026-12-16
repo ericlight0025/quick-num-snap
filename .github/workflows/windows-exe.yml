@@ -56,4 +56,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" QuickNumSnap.exe --verify-tag --title "Quick Num Snap $TAG" --generate-notes
+        # 從網頁發佈時 Release 已存在，只需補上 EXE；用 git 推標籤時則由這裡建立
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" QuickNumSnap.exe --clobber
+          else
+            gh release create "$TAG" QuickNumSnap.exe --verify-tag --title "Quick Num Snap $TAG" --generate-notes
+          fi
