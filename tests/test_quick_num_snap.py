@@ -120,6 +120,79 @@ class TestAnnotatorAndLayers(unittest.TestCase):
         self.assertEqual(HistoryWindow.pick_readable_snippet(raw), "訂單編號 ORD-2026-8891")
 
 
+class TestPenToolsInteraction(unittest.TestCase):
+    """以真實滑鼠／鍵盤事件走完整流程：選工具 → 拖曳 → 存檔，確認紅筆與螢光筆真的畫得出來。"""
+
+    @staticmethod
+    def _drag(canvas: tk.Canvas, start: tuple[int, int], end: tuple[int, int], shift: bool = False) -> None:
+        state = 0x0100 | (0x0001 if shift else 0)
+        canvas.event_generate("<ButtonPress-1>", x=start[0], y=start[1])
+        for i in range(1, 11):
+            x = start[0] + (end[0] - start[0]) * i // 10
+            y = start[1] + (end[1] - start[1]) * i // 10
+            canvas.event_generate("<B1-Motion>", x=x, y=y, state=state)
+        canvas.event_generate("<ButtonRelease-1>", x=end[0], y=end[1], state=state)
+        canvas.update()
+
+    def test_overlay_buttons_draw_and_save_strokes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = AppConfig(temp_dir=str(tmp), ocr_enabled=False)
+            root = tk.Tk()
+            root.withdraw()
+            worker = WindowsOcrWorker()
+            results: list = []
+            fake_screen = Image.new("RGB", (900, 700), (255, 255, 255))
+            try:
+                with patch("quick_num_snap.capture_overlay.grab_virtual_screen", return_value=(fake_screen, (0, 0, 900, 700))):
+                    overlay = CaptureOverlay(root=root, config=cfg, ocr_worker=worker, on_complete=results.append)
+                overlay.top.update()
+                self._drag(overlay.canvas, (50, 50), (650, 350))
+                self.assertEqual(overlay.phase, "annotating")
+
+                overlay._tool_btns["pen"].invoke()
+                self._drag(overlay.canvas, (100, 100), (400, 130))
+                overlay._tool_btns["highlighter"].invoke()
+                self._drag(overlay.canvas, (100, 200), (400, 220), shift=True)
+
+                self.assertEqual([it.kind for it in overlay.session.items], ["pen", "highlighter"])
+                pts = overlay.session.items[1].points or []
+                self.assertEqual(pts[0][1], pts[-1][1])  # Shift 拉出水平直線
+
+                with patch("quick_num_snap.capture_overlay.copy_image_to_clipboard", return_value=True):
+                    overlay._finish_and_save()
+                self.assertEqual(len(results), 1)
+                with Image.open(results[0].saved.png_path) as saved:
+                    red = saved.convert("RGB").getpixel((200, 65))
+                    yellow = saved.convert("RGB").getpixel((200, 150))
+                self.assertGreater(red[0], red[1] + 100)
+                self.assertGreater(yellow[0], yellow[2] + 50)
+                _, reloaded = load_capture_layers(results[0].saved)
+                self.assertEqual([it.kind for it in reloaded.items], ["pen", "highlighter"])
+            finally:
+                worker.close()
+                root.destroy()
+
+    def test_editor_buttons_draw_and_persist_strokes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            save_capture_pair(image=Image.new("RGB", (500, 300), (255, 255, 255)), text="", temp_dir=Path(tmp))
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with patch("quick_num_snap.history_window.copy_image_to_clipboard", return_value=True):
+                    hw = HistoryWindow(root=root, config=AppConfig(temp_dir=str(tmp)))
+                    hw.win.update()
+                    canvas = hw.editor_canvas
+                    cx, cy = canvas.winfo_width() // 2, canvas.winfo_height() // 2
+                    for mode in ("pen", "highlighter"):
+                        hw._tool_btns[mode].invoke()
+                        self._drag(canvas, (cx - 50, cy), (cx + 50, cy + 10))
+                    _, reloaded = load_capture_layers(hw.captures[0])
+                    self.assertEqual([it.kind for it in reloaded.items], ["pen", "highlighter"])
+                    hw.win.destroy()
+            finally:
+                root.destroy()
+
+
 class TestStorageAndRaceFixes(unittest.TestCase):
     def test_unannotated_capture_skips_duplicate_raw_png_until_edited(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -70,3 +70,12 @@ build_exe.bat
 ```
 
 完成後雙擊 `dist\QuickNumSnap.exe`，程式會常駐系統匣。收到 EXE 的使用者可直接執行，不必安裝 Python。請把 EXE 放在可寫入的資料夾，因為 `captures/`、`logs/` 與選用的 `config.json` 都以 EXE 所在位置為基準。OCR 仍使用 Windows 本機辨識功能。
+
+### 發佈新版
+
+EXE 由 GitHub Actions 打包，並在 Windows 上實際用滑鼠畫過紅筆與螢光筆，通過後才會發佈。更新 `pyproject.toml` 與 `quick_num_snap/__init__.py` 的版號、合併到 `main` 後，推送標籤即可：
+
+```bat
+git tag v1.2.0
+git push origin v1.2.0
+```

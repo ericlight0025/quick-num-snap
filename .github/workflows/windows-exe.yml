@@ -1,0 +1,59 @@
+name: Windows EXE
+
+# PR / main：測試、打包、實際操作 EXE 驗收。
+# 推送 v* 標籤：以上全過才把「同一個」EXE 發佈到 Releases，避免 EXE 與原始碼版本脫節。
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt PyInstaller==6.20.0
+      - name: 標註與畫筆測試
+        run: python -m unittest -v tests.test_quick_num_snap.TestAnnotatorAndLayers tests.test_quick_num_snap.TestPenToolsInteraction tests.test_quick_num_snap.TestStorageAndRaceFixes tests.test_quick_num_snap.TestRenameAndZoom tests.test_quick_num_snap.TestClipboardErrorReportingAndLogging
+      - name: 打包 EXE
+        shell: cmd
+        run: build_exe.bat
+      - name: 用滑鼠實際操作 EXE 的紅筆與螢光筆
+        run: python tests/smoke_exe.py dist/QuickNumSnap.exe smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-screenshots
+          path: smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuickNumSnap
+          path: dist/QuickNumSnap.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: QuickNumSnap
+      - name: 發佈到 Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" QuickNumSnap.exe --verify-tag --title "Quick Num Snap $TAG" --generate-notes
