@@ -26,7 +26,12 @@ from .storage import (
     save_updated_capture_layers,
     update_capture_text,
 )
-from .win32_bridge import copy_image_to_clipboard, copy_text_to_clipboard, get_system_dpi_scale
+from .win32_bridge import (
+    copy_image_to_clipboard,
+    copy_text_to_clipboard,
+    get_system_dpi_scale,
+    set_ime_enabled,
+)
 
 
 logger = get_logger("editor")
@@ -136,9 +141,10 @@ class HistoryWindow:
         self.win.bind("<Control-KP_Add>", lambda _e: (self._step_zoom(1), "break")[1])
         self.win.bind("<Control-minus>", lambda _e: (self._step_zoom(-1), "break")[1])
         self.win.bind("<Control-KP_Subtract>", lambda _e: (self._step_zoom(-1), "break")[1])
-        self.win.bind("<Control-0>", lambda _e: (self._reset_zoom_fit(), "break")[1])
+        self.win.bind("<Control-Key-0>", lambda _e: (self._reset_zoom_fit(), "break")[1])
         self.win.bind("<Control-KP_0>", lambda _e: (self._reset_zoom_fit(), "break")[1])
-        self.win.bind("<Control-1>", lambda _e: (self._set_zoom_100(), "break")[1])
+        # 必須寫 Key-1：Tk 會把 <Control-1> 解讀成「Ctrl＋滑鼠左鍵」
+        self.win.bind("<Control-Key-1>", lambda _e: (self._set_zoom_100(), "break")[1])
         self.win.bind("<Control-KP_1>", lambda _e: (self._set_zoom_100(), "break")[1])
 
     def is_visible(self) -> bool:
@@ -161,8 +167,9 @@ class HistoryWindow:
     def notify_ocr_updated(self, txt_path: Path, new_text: str) -> None:
         for idx, cap in enumerate(self.captures):
             if cap.txt_path.resolve() == txt_path.resolve():
+                untouched = self.text_box.get("1.0", "end-1c").strip() == cap.text.strip()
                 cap.text = new_text
-                if idx == self._selected_capture_idx:
+                if idx == self._selected_capture_idx and untouched:  # 不蓋掉使用者正在打的內容
                     self.text_box.delete("1.0", "end")
                     if new_text:
                         self.text_box.insert("1.0", new_text)
@@ -467,6 +474,8 @@ class HistoryWindow:
         self.editor_canvas.bind("<MouseWheel>", self._on_canvas_wheel)
         self.editor_canvas.bind("<KeyPress>", self._on_canvas_key)
         self.editor_canvas.bind("<KeyRelease-space>", self._on_space_release)
+        self.editor_canvas.bind("<FocusIn>", lambda _e: set_ime_enabled(self.editor_canvas.winfo_id(), False))
+        self.editor_canvas.bind("<FocusOut>", self._on_canvas_focus_out)
 
         # [右下區] 辨識文字內容卡
         txt_card = tk.Frame(
@@ -653,6 +662,7 @@ class HistoryWindow:
 
     # ---------------- 清單載入與切換 ----------------
     def refresh_list(self, select_stem: str | None = None) -> None:
+        self.flush_pending_edits()
         temp_dir = self.config.resolved_temp_dir()
         self.captures = list_recent_captures(temp_dir, limit=self.config.max_temp_items)
         self._count_var.set(f"({len(self.captures)})")
@@ -879,8 +889,15 @@ class HistoryWindow:
             self._card_widgets[idx]["hover"] = on
             self._refresh_card_styles()
 
+    def flush_pending_edits(self) -> None:
+        """離開目前這張圖之前，先存下打到一半的數字與尚未儲存的文字修改。"""
+        if self._typing_text:
+            self._commit_typing_in_editor()
+        self._auto_save_text_quietly()
+
     def _on_card_click(self, idx: int) -> None:
         if idx != self._selected_capture_idx:
+            self.flush_pending_edits()
             self._load_capture_into_editor(idx)
         self._refresh_card_styles()
 
@@ -1018,6 +1035,10 @@ class HistoryWindow:
     def _on_pan_end(self, _event: tk.Event) -> None:
         self._pan_drag_start = None
         self.editor_canvas.configure(cursor="tcross")
+
+    def _on_canvas_focus_out(self, event: tk.Event) -> None:
+        set_ime_enabled(self.editor_canvas.winfo_id(), True)
+        self._on_space_release(event)  # 焦點離開後收不到放開空白鍵，避免卡在平移模式
 
     def _on_space_release(self, _event: tk.Event) -> None:
         self._space_pan_held = False
@@ -1166,6 +1187,8 @@ class HistoryWindow:
         if self._typing_text:
             self._commit_typing_in_editor()
         self._tool_mode = mode
+        self._active_stroke_raw.clear()  # 畫到一半切換工具：放棄未完成的筆畫
+        self._active_stroke_preview.clear()
         self._hover_layer_idx = None
         self._refresh_tool_button_styles()
         self._redraw_editor_canvas()
@@ -1477,13 +1500,18 @@ class HistoryWindow:
             if low_k in ("h", "m"):
                 self._set_tool_mode("highlighter")
                 return "break"
-            if keysym == "bracketleft":
-                sc = self._session.adjust_scale(-1)
-                self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
-                return "break"
-            if keysym == "bracketright":
-                sc = self._session.adjust_scale(1)
-                self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
+            # Tk 8.6 回報 bracketleft／bracketright，Tk 9 直接回報 [ ]
+            if keysym in ("bracketleft", "bracketright", "[", "]"):
+                steps = 1 if keysym in ("bracketright", "]") else -1
+                hit_idx = self._session.hit_test(*self._canvas_to_image_coords(*self._mouse_canvas_pos))
+                if hit_idx is not None:
+                    self._push_undo_snapshot()
+                    self._session.adjust_scale(steps, target_index=hit_idx)
+                    self._redraw_editor_canvas()
+                    self._persist_layers_and_sync_clipboard("已調整圖層大小並同步剪貼簿")
+                else:
+                    sc = self._session.adjust_scale(steps)
+                    self._flash_status(f"畫筆／標號尺寸：{int(round(sc * 100))}%")
                 return "break"
 
         if not self._typing_text and self._selected_layer_idx is not None:
@@ -1616,7 +1644,7 @@ class HistoryWindow:
             return
         cap = self.captures[self._selected_capture_idx]
         new_txt = self.text_box.get("1.0", "end-1c").strip()
-        if new_txt != cap.text:
+        if new_txt != cap.text.strip() and cap.png_path.exists():
             update_capture_text(cap.txt_path, new_txt)
             cap.text = new_txt
             self._update_text_meta_label(new_txt)

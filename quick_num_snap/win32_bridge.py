@@ -15,6 +15,7 @@ user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 gdi32 = ctypes.windll.gdi32
 shell32 = ctypes.windll.shell32
+imm32 = ctypes.windll.imm32
 
 # --- 64-bit 安全型別宣告 ---
 LRESULT = ctypes.c_ssize_t
@@ -51,6 +52,16 @@ user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.DefWindowProcW.restype = LRESULT
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
+user32.GetParent.argtypes = [wintypes.HWND]
+user32.GetParent.restype = wintypes.HWND
+imm32.ImmAssociateContextEx.argtypes = [wintypes.HWND, ctypes.c_void_p, wintypes.DWORD]
+imm32.ImmAssociateContextEx.restype = wintypes.BOOL
+user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+user32.UnregisterClassW.restype = wintypes.BOOL
+user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+user32.SetTimer.restype = ctypes.c_size_t
+user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+user32.KillTimer.restype = wintypes.BOOL
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.RegisterHotKey.restype = wintypes.BOOL
 user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
@@ -138,6 +149,7 @@ WM_OPEN_HISTORY = WM_USER + 22
 
 WM_LBUTTONUP = 0x0202
 WM_LBUTTONDBLCLK = 0x0203
+WM_TIMER = 0x0113
 WM_RBUTTONUP = 0x0205
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
@@ -145,7 +157,7 @@ WM_SYSKEYDOWN = 0x0104
 WH_KEYBOARD_LL = 13
 VK_SNAPSHOT = 0x2C
 VK_CONTROL = 0x11
-VK_MENU = 0x12
+VK_MODIFIERS = (0x10, 0x11, 0x12, 0x5B, 0x5C)  # Shift, Ctrl, Alt, 左右 Win
 VK_SHIFT = 0x10
 
 MOD_ALT = 0x0001
@@ -172,6 +184,7 @@ ID_TRAY_CAPTURE = 1001
 ID_TRAY_HISTORY = 1002
 ID_TRAY_OPEN_DIR = 1003
 ID_TRAY_EXIT = 1004
+TIMER_TRAY_SINGLE_CLICK = 1
 
 HOTKEY_ID_PRTSC = 1
 HOTKEY_ID_CTRL_PRTSC = 2
@@ -228,6 +241,16 @@ def grab_virtual_screen() -> tuple[Image.Image, tuple[int, int, int, int]]:
     except TypeError:
         img = ImageGrab.grab()
     return img.convert("RGB"), rect
+
+
+def set_ime_enabled(hwnd: int, enabled: bool) -> None:
+    """開關視窗的輸入法。注音等輸入法開著時，數字與 P／H／B 快捷鍵會被吃掉，因此畫布取得焦點時要關閉。"""
+    iace_default = 0x0010
+    # Tk 的鍵盤焦點落在畫布與最外層視窗之間的某一層，因此從畫布往上每一層都要設定
+    target: int | None = hwnd
+    while target:
+        imm32.ImmAssociateContextEx(target, None, iace_default if enabled else 0)
+        target = user32.GetParent(target)
 
 
 def _open_clipboard_with_retry(retries: int = 6, delay_sec: float = 0.02) -> bool:
@@ -611,7 +634,11 @@ class Win32TrayAndHotkeyHost:
         class_name = "QuickNumSnapTrayWndClass"
         window_title = "QuickNumSnap_TrayHost_v1"
 
+        # 雙擊的訊息順序是 DOWN, UP, DBLCLK, UP：單擊需等過雙擊時限才算數，雙擊後的 UP 也要忽略
+        ignore_next_up = False
+
         def _wnd_proc(hwnd: wintypes.HWND, msg: int, wparam: int, lparam: int) -> int:
+            nonlocal ignore_next_up
             if msg == WM_HOTKEY:
                 if not self.is_busy_fn():
                     self._emit("capture")
@@ -626,12 +653,21 @@ class Win32TrayAndHotkeyHost:
             if msg == WM_TRAYICON:
                 event_code = lparam & 0xFFFF
                 if event_code == WM_LBUTTONUP:
-                    if not self.is_busy_fn():
-                        self._emit("capture")
+                    if ignore_next_up:
+                        ignore_next_up = False
+                    else:
+                        user32.SetTimer(hwnd, TIMER_TRAY_SINGLE_CLICK, user32.GetDoubleClickTime(), None)
                 elif event_code == WM_LBUTTONDBLCLK:
+                    user32.KillTimer(hwnd, TIMER_TRAY_SINGLE_CLICK)
+                    ignore_next_up = True
                     self._emit("history")
                 elif event_code == WM_RBUTTONUP:
                     self._show_context_menu(hwnd)
+                return 0
+            if msg == WM_TIMER and wparam == TIMER_TRAY_SINGLE_CLICK:
+                user32.KillTimer(hwnd, TIMER_TRAY_SINGLE_CLICK)
+                if not self.is_busy_fn():
+                    self._emit("capture")
                 return 0
             if msg == WM_COMMAND:
                 cmd_id = wparam & 0xFFFF
@@ -691,25 +727,33 @@ class Win32TrayAndHotkeyHost:
         self._nid = nid
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
 
-        # 預設僅註冊單一 PrintScreen 熱鍵（不額外搶佔其他常用組合鍵）；若被系統佔用則自動啟動低階鍵盤 Hook 接手
+        # Windows 11 預設會用 PrintScreen 開「剪取工具」，且 RegisterHotKey 仍回報成功，按鍵卻收不到。
+        # 因此優先用低階鍵盤 Hook 在系統之前攔下單獨的 PrintScreen；
+        # 熱鍵仍一併註冊，涵蓋 Hook 收不到按鍵的情況（例如前景是系統管理員視窗）。
         if self.use_print_screen:
             ok_prtsc = bool(user32.RegisterHotKey(hwnd, HOTKEY_ID_PRTSC, MOD_NOREPEAT, VK_SNAPSHOT))
-            if ok_prtsc:
-                self.prtsc_mode = "hotkey"
-            else:
-                def _ll_kb_proc(n_code: int, wparam: int, lparam: int) -> int:
-                    if n_code >= 0 and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                        kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                        if kb.vkCode == VK_SNAPSHOT:
-                            alt_down = (user32.GetAsyncKeyState(VK_MENU) & 0x8000) != 0
-                            if not alt_down and not self.is_busy_fn():
-                                user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0)
-                                return 1
-                    return user32.CallNextHookEx(self._hook_handle, n_code, wparam, lparam)
+            prtsc_held = False
 
-                self._hookproc_ref = HOOKPROC(_ll_kb_proc)
-                self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hookproc_ref, None, 0)
-                self.prtsc_mode = "ll_hook" if self._hook_handle else "unavailable"
+            def _ll_kb_proc(n_code: int, wparam: int, lparam: int) -> int:
+                nonlocal prtsc_held
+                if n_code >= 0:
+                    kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    if kb.vkCode == VK_SNAPSHOT:
+                        if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                            # Alt／Ctrl／Shift／Win＋PrintScreen 保留給系統原本的功能
+                            if prtsc_held or not any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in VK_MODIFIERS):
+                                if not prtsc_held:
+                                    prtsc_held = True
+                                    user32.PostMessageW(hwnd, WM_TRIGGER_CAPTURE, 0, 0)
+                                return 1
+                        elif prtsc_held:
+                            prtsc_held = False
+                            return 1
+                return user32.CallNextHookEx(self._hook_handle, n_code, wparam, lparam)
+
+            self._hookproc_ref = HOOKPROC(_ll_kb_proc)
+            self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hookproc_ref, hinst, 0)
+            self.prtsc_mode = "ll_hook" if self._hook_handle else ("hotkey" if ok_prtsc else "unavailable")
 
         parsed_backup = parse_hotkey_spec(self.backup_hotkey)
         if parsed_backup:
@@ -732,7 +776,11 @@ class Win32TrayAndHotkeyHost:
         user32.UnregisterHotKey(hwnd, HOTKEY_ID_BACKUP)
         if self._nid:
             shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+        # 不解除註冊的話，同一程序再次啟動會沿用這次的（已失效的）視窗程序
+        user32.UnregisterClassW(class_name, hinst)
 
     def stop(self) -> None:
         if self._hwnd:
             user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
+            if self._thread is not None:
+                self._thread.join(timeout=2.0)  # 等圖示、熱鍵與鍵盤 Hook 都清乾淨

@@ -192,6 +192,8 @@ class QuickNumSnapApp:
 
     def _quit_app(self) -> None:
         logger.info("QuickNumSnap 收到結束指令")
+        if self._history_win is not None and self._history_win.win.winfo_exists():
+            self._history_win.flush_pending_edits()
         if self._tray_host is not None:
             self._tray_host.stop()
         try:

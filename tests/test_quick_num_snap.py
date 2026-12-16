@@ -505,6 +505,55 @@ class TestClipboardErrorReportingAndLogging(unittest.TestCase):
         finally:
             host.stop()
 
+    def test_tray_double_click_opens_editor_without_capturing(self) -> None:
+        """Windows 雙擊的實際訊息順序是 DOWN, UP, DBLCLK, UP；不可因第一個 UP 就先觸發擷圖。"""
+        import ctypes
+
+        from quick_num_snap.win32_bridge import WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_TRAYICON
+
+        def _drain(q: queue.Queue[str]) -> list[str]:
+            out = []
+            while not q.empty():
+                out.append(q.get_nowait())
+            return out
+
+        q: queue.Queue[str] = queue.Queue()
+        host = Win32TrayAndHotkeyHost(command_queue=q, use_print_screen=False, backup_hotkey="")
+        host.start()
+        post = ctypes.windll.user32.PostMessageW
+        wait_sec = ctypes.windll.user32.GetDoubleClickTime() / 1000 + 0.4
+        try:
+            for code in (WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP):
+                post(host._hwnd, WM_TRAYICON, 1, code)
+                time.sleep(0.08)
+            time.sleep(wait_sec)
+            self.assertEqual(_drain(q), ["history"])
+
+            post(host._hwnd, WM_TRAYICON, 1, WM_LBUTTONUP)
+            time.sleep(wait_sec)
+            self.assertEqual(_drain(q), ["capture"])
+        finally:
+            host.stop()
+
+    def test_real_print_screen_key_captures_exactly_once(self) -> None:
+        """Windows 11 會用 PrintScreen 開剪取工具；必須由本程式收到，且熱鍵與 Hook 不可重複觸發。"""
+        import ctypes
+
+        keybd_event = ctypes.windll.user32.keybd_event
+        q: queue.Queue[str] = queue.Queue()
+        host = Win32TrayAndHotkeyHost(command_queue=q, use_print_screen=True, backup_hotkey="")
+        host.start()
+        try:
+            self.assertEqual(host.prtsc_mode, "ll_hook")
+            for expected in (1, 2):
+                keybd_event(0x2C, 0, 0, 0)
+                time.sleep(0.05)
+                keybd_event(0x2C, 0, 0x0002, 0)
+                time.sleep(0.6)
+                self.assertEqual(q.qsize(), expected)
+        finally:
+            host.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
