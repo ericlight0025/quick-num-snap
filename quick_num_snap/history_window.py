@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 from pathlib import Path
@@ -180,8 +181,8 @@ class HistoryWindow:
                     if new_text:
                         self.text_box.insert("1.0", new_text)
                     self._update_text_meta_label(new_text)
+                self._update_card(idx)
                 break
-        self._rebuild_listbox_labels_preserve_selection()
 
     def _build_ui(self) -> None:
         s = self.ui_scale
@@ -279,6 +280,7 @@ class HistoryWindow:
         self._cards_inner.bind("<MouseWheel>", self._on_cards_wheel)
         self._card_widgets: list[dict] = []
         self._thumb_cache: dict[tuple[str, float], tuple[ImageTk.PhotoImage, tuple[int, int]]] = {}
+        self._layer_count_cache: dict[str, tuple[int, int]] = {}
 
         # 將縮放與檔案資訊移到畫布下緣，避免和標註工具、複製按鈕爭用寬度。
         paned = tk.PanedWindow(self.win, orient="vertical", bg=ui.LINE, sashwidth=round(5 * s),
@@ -475,7 +477,7 @@ class HistoryWindow:
                 return
 
             self.captures[idx] = updated
-            self._rebuild_listbox_labels_preserve_selection()
+            self._update_card(idx)
             self._update_file_meta_label(updated)
             dlg.destroy()
             self._flash_status(f"已重新命名為 {updated.png_path.name}", is_error=False)
@@ -584,20 +586,26 @@ class HistoryWindow:
         self._thumb_cache[key] = (tk_img, orig_size)
         return tk_img, orig_size
 
-    @staticmethod
-    def _count_layers(cap: SavedCapture) -> int:
+    def _cached_layer_count(self, cap: SavedCapture) -> int:
+        # 依圖層檔修改時間快取，重新整理清單時不必重讀每一份 JSON。
         from .storage import layers_json_path_for
-        import json as _json
 
-        p = layers_json_path_for(cap.png_path.parent, cap.stem)
-        if not p.exists():
-            return 0
+        path = layers_json_path_for(cap.png_path.parent, cap.stem)
         try:
-            data = _json.loads(p.read_text(encoding="utf-8"))
-            items = data.get("items") if isinstance(data, dict) else data
-            return len(items or [])
-        except Exception:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
             return 0
+        cached = self._layer_count_cache.get(str(cap.png_path))
+        if cached is not None and cached[0] == mtime:
+            return cached[1]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            items = data.get("items") if isinstance(data, dict) else data
+            count = len(items or [])
+        except Exception:
+            count = 0
+        self._layer_count_cache[str(cap.png_path)] = (mtime, count)
+        return count
 
     def _bind_card_events(self, widget: tk.Misc, idx: int) -> None:
         widget.bind("<Button-1>", lambda _e, i=idx: self._on_card_click(i))
@@ -607,6 +615,7 @@ class HistoryWindow:
         widget.bind("<MouseWheel>", self._on_cards_wheel)
 
     def _populate_listbox(self) -> None:
+        """重建整份卡片清單。只在清單內容或順序改變（重新整理）時使用，單張圖片的修改改用 _update_card。"""
         for child in self._cards_inner.winfo_children():
             child.destroy()
         self._card_widgets = []
@@ -630,104 +639,118 @@ class HistoryWindow:
                     side="left", fill="x", expand=True, padx=(int(8 * s), 0), pady=(int(2 * s), 0)
                 )
                 hdr.bind("<MouseWheel>", self._on_cards_wheel)
+            self._card_widgets.append(self._build_card(idx))
 
-            is_custom = not cap.stem.startswith("snap_")
-            title = cap.stem if is_custom else cap.created_at.strftime("%H:%M:%S")
-            if len(title) > 18:
-                title = title[:18] + "…"
-
-            thumb, orig_size = self._get_thumbnail(cap)
-            snippet = self.pick_readable_snippet(cap.text)
-            if not snippet:
-                dims = f"{orig_size[0]}×{orig_size[1]}" if orig_size[0] else ""
-                snippet = dims if not is_custom else f"{cap.created_at.strftime('%H:%M')}  ·  {dims}"
-            elif is_custom:
-                snippet = f"{cap.created_at.strftime('%H:%M')}  ·  {snippet}"
-            layer_count = self._count_layers(cap)
-
-            card = tk.Frame(self._cards_inner, bg=ui.PANEL, cursor="hand2")
-            card.pack(fill="x", padx=int(6 * s), pady=(0, int(2 * s)))
-
-            accent = tk.Frame(card, bg=ui.PANEL, width=int(3 * s))
-            accent.pack(side="left", fill="y")
-
-            body = tk.Frame(card, bg=ui.PANEL, padx=int(8 * s), pady=int(7 * s))
-            body.pack(side="left", fill="both", expand=True)
-
-            thumb_lbl = tk.Label(
-                body,
-                image=thumb if thumb is not None else "",
-                text="" if thumb is not None else "無預覽",
-                bg=ui.CANVAS,
-                fg="#475569",
-                bd=0,
-                highlightthickness=max(1, int(round(s))),
-                highlightbackground=ui.LINE,
-            )
-            thumb_lbl.pack(side="left")
-
-            info = tk.Frame(body, bg=ui.PANEL, padx=int(6 * s))
-            info.pack(side="left", fill="both", expand=True)
-
-            title_row = tk.Frame(info, bg=ui.PANEL)
-            title_row.pack(fill="x", pady=(int(4 * s), int(2 * s)))
-
-            title_lbl = tk.Label(
-                title_row,
-                text=title,
-                bg=ui.PANEL,
-                fg=ui.TEXT,
-                font=ui.font(s, 13, True),
-                anchor="w",
-            )
-            title_lbl.pack(side="left")
-
-            pill = None
-            if layer_count > 0:
-                pill = tk.Label(
-                    title_row,
-                    text=f" {layer_count} ",
-                    bg=ui.ACCENT,
-                    fg=ui.CANVAS,
-                    font=ui.font(s, 11, True),
-                )
-                pill.pack(side="right")
-
-            sub_lbl = tk.Label(
-                info,
-                text=snippet,
-                bg=ui.PANEL,
-                fg=ui.MUTED,
-                font=ui.font(s, 11),
-                anchor="w",
-            )
-            sub_lbl.pack(fill="x")
-
-            bg_widgets = [card, body, info, title_row, title_lbl, sub_lbl]
-            for w in bg_widgets + [accent, thumb_lbl] + ([pill] if pill else []):
-                self._bind_card_events(w, idx)
-
-            self._card_widgets.append({"card": card, "accent": accent, "bg": bg_widgets, "hover": False})
-
+        # 已不在清單上的圖片，釋放它們的縮圖與圖層數快取。
+        paths = {str(cap.png_path) for cap in self.captures}
+        for key in [k for k in self._thumb_cache if k[0] not in paths]:
+            del self._thumb_cache[key]
+        for key in [k for k in self._layer_count_cache if k not in paths]:
+            del self._layer_count_cache[key]
         self._refresh_card_styles()
 
+    def _build_card(self, idx: int) -> dict:
+        s = self.ui_scale
+        card = tk.Frame(self._cards_inner, bg=ui.PANEL, cursor="hand2")
+        card.pack(fill="x", padx=int(6 * s), pady=(0, int(2 * s)))
+
+        accent = tk.Frame(card, bg=ui.PANEL, width=int(3 * s))
+        accent.pack(side="left", fill="y")
+
+        body = tk.Frame(card, bg=ui.PANEL, padx=int(8 * s), pady=int(7 * s))
+        body.pack(side="left", fill="both", expand=True)
+
+        thumb_lbl = tk.Label(
+            body,
+            bg=ui.CANVAS,
+            fg="#475569",
+            bd=0,
+            highlightthickness=max(1, int(round(s))),
+            highlightbackground=ui.LINE,
+        )
+        thumb_lbl.pack(side="left")
+
+        info = tk.Frame(body, bg=ui.PANEL, padx=int(6 * s))
+        info.pack(side="left", fill="both", expand=True)
+
+        title_row = tk.Frame(info, bg=ui.PANEL)
+        title_row.pack(fill="x", pady=(int(4 * s), int(2 * s)))
+
+        title_lbl = tk.Label(title_row, bg=ui.PANEL, fg=ui.TEXT, font=ui.font(s, 13, True), anchor="w")
+        title_lbl.pack(side="left")
+
+        sub_lbl = tk.Label(info, bg=ui.PANEL, fg=ui.MUTED, font=ui.font(s, 11), anchor="w")
+        sub_lbl.pack(fill="x")
+
+        bg_widgets = [card, body, info, title_row, title_lbl, sub_lbl]
+        for w in bg_widgets + [accent, thumb_lbl]:
+            self._bind_card_events(w, idx)
+        entry = {"idx": idx, "card": card, "accent": accent, "bg": bg_widgets, "hover": False,
+                 "thumb": thumb_lbl, "title_row": title_row, "title": title_lbl, "sub": sub_lbl, "pill": None}
+        self._fill_card(entry)
+        return entry
+
+    def _fill_card(self, entry: dict, layer_count: int | None = None) -> None:
+        """依擷圖目前的檔名、縮圖、文字與圖層數更新卡片內容。"""
+        s = self.ui_scale
+        cap = self.captures[entry["idx"]]
+        is_custom = not cap.stem.startswith("snap_")
+        title = cap.stem if is_custom else cap.created_at.strftime("%H:%M:%S")
+        if len(title) > 18:
+            title = title[:18] + "…"
+
+        thumb, orig_size = self._get_thumbnail(cap)
+        snippet = self.pick_readable_snippet(cap.text)
+        if not snippet:
+            dims = f"{orig_size[0]}×{orig_size[1]}" if orig_size[0] else ""
+            snippet = dims if not is_custom else f"{cap.created_at.strftime('%H:%M')}  ·  {dims}"
+        elif is_custom:
+            snippet = f"{cap.created_at.strftime('%H:%M')}  ·  {snippet}"
+        if layer_count is None:
+            layer_count = self._cached_layer_count(cap)
+
+        entry["thumb"].configure(image=thumb if thumb is not None else "", text="" if thumb is not None else "無預覽")
+        entry["title"].configure(text=title)
+        entry["sub"].configure(text=snippet)
+
+        pill = entry["pill"]
+        if layer_count > 0 and pill is None:
+            pill = entry["pill"] = tk.Label(entry["title_row"], bg=ui.ACCENT, fg=ui.CANVAS, font=ui.font(s, 11, True))
+            pill.pack(side="right")
+            self._bind_card_events(pill, entry["idx"])
+        elif layer_count <= 0 and pill is not None:
+            pill.destroy()
+            pill = entry["pill"] = None
+        if pill is not None:
+            pill.configure(text=f" {layer_count} ")
+
+    def _update_card(self, idx: int | None, layer_count: int | None = None) -> None:
+        """只更新一張卡片，保留其他卡片、選取狀態與捲動位置。"""
+        if idx is not None and 0 <= idx < len(self._card_widgets):
+            self._fill_card(self._card_widgets[idx], layer_count)
+
+    def _style_card(self, idx: int | None) -> None:
+        if idx is None or not (0 <= idx < len(self._card_widgets)):
+            return
+        entry = self._card_widgets[idx]
+        if idx == self._selected_capture_idx:
+            bg, accent = ui.SELECT, ui.ACCENT
+        elif entry["hover"]:
+            bg, accent = ui.BUTTON, ui.BUTTON
+        else:
+            bg, accent = ui.PANEL, ui.PANEL
+        entry["accent"].configure(bg=accent)
+        for w in entry["bg"]:
+            w.configure(bg=bg)
+
     def _refresh_card_styles(self) -> None:
-        for idx, entry in enumerate(self._card_widgets):
-            selected = idx == self._selected_capture_idx
-            if selected:
-                bg, accent = ui.SELECT, ui.ACCENT
-            elif entry["hover"]:
-                bg, accent = ui.BUTTON, ui.BUTTON
-            else:
-                bg, accent = ui.PANEL, ui.PANEL
-            entry["accent"].configure(bg=accent)
-            for w in entry["bg"]:
-                w.configure(bg=bg)
+        for idx in range(len(self._card_widgets)):
+            self._style_card(idx)
 
     def _set_card_hover(self, idx: int, on: bool) -> None:
         if 0 <= idx < len(self._card_widgets):
             self._card_widgets[idx]["hover"] = on
-            self._refresh_card_styles()
+            self._style_card(idx)
 
     def flush_pending_edits(self) -> None:
         """離開目前這張圖之前，先存下打到一半的數字、未放開的拖曳與尚未儲存的文字修改。"""
@@ -740,7 +763,6 @@ class HistoryWindow:
         if idx != self._selected_capture_idx:
             self.flush_pending_edits()
             self._load_capture_into_editor(idx)
-        self._refresh_card_styles()
 
     def _on_card_double_click(self, idx: int) -> None:
         self._on_card_click(idx)
@@ -765,9 +787,6 @@ class HistoryWindow:
         elif bottom > cur_top + view_h:
             self._cards_canvas.yview_moveto(max(0.0, (bottom - view_h) / total_h))
 
-    def _rebuild_listbox_labels_preserve_selection(self) -> None:
-        self._populate_listbox()
-
     def _load_capture_into_editor(self, idx: int) -> None:
         if not (0 <= idx < len(self.captures)):
             return
@@ -775,10 +794,10 @@ class HistoryWindow:
         self._pan_x = 0.0
         self._pan_y = 0.0
         self._pan_drag_start = None
-        self._selected_capture_idx = idx
+        previous, self._selected_capture_idx = self._selected_capture_idx, idx
         cap = self.captures[idx]
-        if getattr(self, "_card_widgets", None):
-            self._refresh_card_styles()
+        self._style_card(previous)
+        self._style_card(idx)
 
         try:
             base_img, session = load_capture_layers(cap, default_badge_color=self.config.badge_color)
@@ -1012,7 +1031,7 @@ class HistoryWindow:
             self._flash_status(f"圖層未能存檔：{exc}", is_error=True)
             return
         self._invalidate_thumb_cache_for(cap.png_path)
-        self._rebuild_listbox_labels_preserve_selection()
+        self._update_card(self._selected_capture_idx, len(self._session.items))
         self._update_file_meta_label(cap)
         if not sync_clipboard:
             return
@@ -1236,7 +1255,7 @@ class HistoryWindow:
             update_capture_text(cap.txt_path, new_txt)
             cap.text = new_txt
             self._update_text_meta_label(new_txt)
-            self._rebuild_listbox_labels_preserve_selection()
+            self._update_card(self._selected_capture_idx)
 
     def _save_edited_text(self) -> None:
         if self._selected_capture_idx is None:
@@ -1246,7 +1265,7 @@ class HistoryWindow:
         update_capture_text(cap.txt_path, new_txt)
         cap.text = new_txt
         self._update_text_meta_label(new_txt)
-        self._rebuild_listbox_labels_preserve_selection()
+        self._update_card(self._selected_capture_idx)
         self._flash_status("已儲存文字修改", is_error=False)
 
     def _open_folder(self) -> None:
