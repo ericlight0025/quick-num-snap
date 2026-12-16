@@ -9,6 +9,7 @@ from typing import Callable
 
 from PIL import Image, ImageEnhance, ImageTk
 
+from . import studio as ui
 from .annotator import (
     AnnotationItem,
     AnnotationSession,
@@ -230,8 +231,8 @@ class CaptureOverlay:
                 tb[1] - pad_y,
                 tb[2] + pad_x,
                 tb[3] + pad_y,
-                fill="#141824",
-                outline="#3B4258",
+                fill=ui.PANEL,
+                outline=ui.LINE,
                 width=max(1, int(round(self.ui_scale))),
                 tags="select_banner",
             )
@@ -419,7 +420,7 @@ class CaptureOverlay:
             y1,
             x2,
             y2,
-            outline="#FF5252",
+            outline=ui.ACCENT,
             width=max(2, int(round(2 * self.ui_scale))),
             tags="selection_box",
         )
@@ -444,8 +445,8 @@ class CaptureOverlay:
                 tb[1] - py_pad,
                 tb[2] + px_pad,
                 tb[3] + py_pad,
-                fill="#141824",
-                outline="#FF5252",
+                fill=ui.PANEL,
+                outline=ui.ACCENT,
                 width=max(1, int(round(self.ui_scale))),
                 tags="selection_box",
             )
@@ -496,189 +497,45 @@ class CaptureOverlay:
         else:
             py = bottom - panel_h - margin
 
-        panel = tk.Frame(
-            self.canvas,
-            bg="#131722",
-            highlightbackground="#2E3A52",
-            highlightthickness=max(1, int(round(s))),
-            bd=0,
-        )
+        # 工具與 OCR 分列，避免辨識訊息或長檔名把動作按鈕推到畫面外。
+        s = min(s, panel_w / 710, panel_h / 190)
+        gap = round(8 * s)
+        panel = tk.Frame(self.canvas, bg=ui.PANEL, highlightbackground=ui.LINE,
+                         highlightthickness=max(1, round(s)))
         self._panel_frame = panel
-
-        # 單一對齊工具列：左側為 [序號 | 紅筆 | 螢光筆] 切換與狀態，右側為操作按鈕
-        top_bar = tk.Frame(panel, bg="#181D2A", padx=int(14 * s), pady=int(9 * s))
+        top_bar = tk.Frame(panel, bg=ui.PANEL, padx=gap, pady=gap)
         top_bar.pack(fill="x")
-        top_bar.bind("<ButtonPress-1>", self._start_panel_drag)
-        top_bar.bind("<B1-Motion>", self._do_panel_drag)
-        top_bar.bind("<ButtonRelease-1>", self._stop_panel_drag)
-
-        tool_group = tk.Frame(top_bar, bg="#111520", padx=int(2 * s), pady=int(2 * s))
-        tool_group.pack(side="left", padx=(0, int(12 * s)))
-
-        t_specs: list[tuple[ToolMode, str]] = [
-            ("badge", "序號 (B)"),
-            ("pen", "● 紅筆 (P)"),
-            ("highlighter", "● 螢光筆 (H)"),
-        ]
-        self._tool_btns = {}
-        for t_mode, t_label in t_specs:
-            b = tk.Button(
-                tool_group,
-                text=t_label,
-                command=lambda m=t_mode: self._set_tool_mode(m),
-                relief="flat",
-                bd=0,
-                highlightthickness=0,
-                padx=int(10 * s),
-                pady=int(4 * s),
-                cursor="hand2",
-                font=("Microsoft JhengHei UI", 9, "bold"),
-            )
-            b.pack(side="left", padx=int(1 * s))
-            self._tool_btns[t_mode] = b
+        grip = ui.symbol(top_bar, "grip", round(16 * s), ui.MUTED)
+        grip.pack(side="left", padx=(0, gap))
+        self._tool_btns = ui.tools(top_bar, s, self._set_tool_mode)
         self._refresh_tool_button_styles()
+        ui.button(top_bar, "完成暫存   Enter", self._finish_and_save, s,
+                  glyph="check", tone="primary").pack(side="right")
+        ui.button(top_bar, "取消   Esc", self._cancel, s, tone="quiet").pack(side="right", padx=gap)
+        ui.button(top_bar, "復原", self._undo_action, s, glyph="undo",
+                  tone="quiet").pack(side="left", padx=gap)
 
-        left_info = tk.Frame(top_bar, bg="#181D2A")
-        left_info.pack(side="left", fill="y")
-
-        status_lbl = tk.Label(
-            left_info,
-            textvariable=self._status_var,
-            bg="#181D2A",
-            fg="#93C5FD",
-            font=("Microsoft JhengHei UI", 10, "bold"),
-            anchor="w",
-        )
-        status_lbl.pack(side="left")
-        self._status_lbl = status_lbl
-
-        sep_lbl = tk.Label(
-            left_info,
-            text="  ·  ",
-            bg="#181D2A",
-            fg="#475569",
-            font=("Microsoft JhengHei UI", 9),
-        )
-        sep_lbl.pack(side="left")
-
-        hint_lbl = tk.Label(
-            left_info,
-            textvariable=self._hint_var,
-            bg="#181D2A",
-            fg="#94A3B8",
-            font=("Microsoft JhengHei UI", 9),
-            anchor="w",
-        )
-        hint_lbl.pack(side="left")
-
-        for w in (left_info, status_lbl, sep_lbl, hint_lbl):
+        tk.Frame(panel, bg=ui.LINE, height=1).pack(fill="x")
+        info = tk.Frame(panel, bg=ui.SURFACE, padx=gap + 3, pady=round(5 * s))
+        info.pack(fill="x")
+        self._btn_copy_text = ui.button(info, "複製文字", self._copy_ocr_box_text, s, glyph="copy")
+        self._btn_copy_text.pack(side="right")
+        ui.symbol(info, "ocr", round(16 * s)).pack(side="left")
+        self._status_lbl = tk.Label(info, textvariable=self._status_var, bg=ui.SURFACE,
+                                    fg=ui.ACCENT, font=ui.font(s, 13, True), anchor="w")
+        self._status_lbl.pack(side="left", padx=gap)
+        hint = tk.Label(info, textvariable=self._hint_var, bg=ui.SURFACE, fg=ui.MUTED,
+                        font=ui.font(s, 12), anchor="w")
+        hint.pack(side="left", fill="x", expand=True, padx=gap)
+        for w in (top_bar, grip, info, self._status_lbl, hint):
+            w.configure(cursor="fleur")
             w.bind("<ButtonPress-1>", self._start_panel_drag)
             w.bind("<B1-Motion>", self._do_panel_drag)
             w.bind("<ButtonRelease-1>", self._stop_panel_drag)
 
-        btn_padx = int(13 * s)
-        btn_pady = int(5 * s)
-        btn_gap = int(8 * s)
-
-        btn_save = tk.Button(
-            top_bar,
-            text="完成暫存 (Enter)",
-            command=self._finish_and_save,
-            bg="#2563EB",
-            fg="#FFFFFF",
-            activebackground="#3B82F6",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            padx=int(16 * s),
-            pady=btn_pady,
-            cursor="hand2",
-            font=("Microsoft JhengHei UI", 9, "bold"),
-        )
-        btn_save.pack(side="right", padx=(btn_gap, 0))
-
-        btn_cancel = tk.Button(
-            top_bar,
-            text="取消 (Esc)",
-            command=self._cancel,
-            bg="#232A3B",
-            fg="#CBD5E1",
-            activebackground="#313B52",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            padx=btn_padx,
-            pady=btn_pady,
-            cursor="hand2",
-            font=("Microsoft JhengHei UI", 9),
-        )
-        btn_cancel.pack(side="right", padx=(btn_gap, 0))
-
-        self._btn_copy_text = tk.Button(
-            top_bar,
-            text="複製文字",
-            command=self._copy_ocr_box_text,
-            bg="#232A3B",
-            fg="#E2E8F0",
-            activebackground="#313B52",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            padx=btn_padx,
-            pady=btn_pady,
-            cursor="hand2",
-            font=("Microsoft JhengHei UI", 9),
-        )
-        self._btn_copy_text.pack(side="right", padx=(btn_gap, 0))
-
-        btn_undo = tk.Button(
-            top_bar,
-            text="復原",
-            command=self._undo_action,
-            bg="#232A3B",
-            fg="#CBD5E1",
-            activebackground="#313B52",
-            activeforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            padx=btn_padx,
-            pady=btn_pady,
-            cursor="hand2",
-            font=("Microsoft JhengHei UI", 9),
-        )
-        btn_undo.pack(side="right")
-
-        # 1px 分隔線
-        tk.Frame(panel, bg="#252E42", height=max(1, int(round(s)))).pack(fill="x")
-
-        # 下方文字區：舒適內距與 1.45x 行距
-        text_container = tk.Frame(panel, bg="#0E121B", padx=int(14 * s), pady=int(10 * s))
+        text_container = tk.Frame(panel, bg=ui.SURFACE)
         text_container.pack(fill="both", expand=True)
-
-        scrollbar = tk.Scrollbar(text_container, orient="vertical")
-        scrollbar.pack(side="right", fill="y")
-
-        txt = tk.Text(
-            text_container,
-            wrap="word",
-            bg="#0E121B",
-            fg="#E2E8F0",
-            insertbackground="#60A5FA",
-            selectbackground="#2563EB",
-            selectforeground="#FFFFFF",
-            relief="flat",
-            bd=0,
-            padx=int(6 * s),
-            pady=int(4 * s),
-            spacing1=int(3 * s),
-            spacing2=int(4 * s),
-            spacing3=int(3 * s),
-            font=("Microsoft JhengHei UI", 10),
-            yscrollcommand=scrollbar.set,
-            undo=True,
-        )
-        txt.pack(side="left", fill="both", expand=True)
-        scrollbar.configure(command=txt.yview)
+        txt = ui.text_area(text_container, s, undo=True)
         # 進度由狀態列顯示，文字框隨時可輸入。貼上、注音選字也可能沒有 KeyRelease。
         txt.edit_modified(False)
         txt.bind("<<Modified>>", self._on_text_widget_edited)
@@ -744,7 +601,7 @@ class CaptureOverlay:
         self._on_text_widget_edited(None)
         self._ui_applied_ocr = True
         if self._status_lbl is not None:
-            self._status_lbl.configure(fg="#93C5FD")
+            self._status_lbl.configure(fg=ui.ACCENT)
         if outcome.ok:
             if outcome.text:
                 self._status_var.set(f"辨識文字（{outcome.line_count} 行）")
@@ -781,17 +638,17 @@ class CaptureOverlay:
         widget_txt = self._read_widget_text_if_applied()
         txt = widget_txt if widget_txt is not None else self._ocr_coord.ocr_text.strip()
         ok = copy_text_to_clipboard(txt)
-        orig = "複製文字"
+        orig = " 複製文字"
         if ok:
-            self._btn_copy_text.configure(text="已複製", bg="#15803D", fg="#FFFFFF")
+            self._btn_copy_text.configure(text=" 已複製", bg="#177457", fg="#FFFFFF")
         else:
             logger.warning("複製 OCR 文字至剪貼簿失敗")
-            self._btn_copy_text.configure(text="複製失敗", bg="#B91C1C", fg="#FFFFFF")
+            self._btn_copy_text.configure(text=" 複製失敗", bg="#B91C1C", fg="#FFFFFF")
         if self._copy_reset:
             self.top.after_cancel(self._copy_reset)
         self._copy_reset = self.top.after(
             1200,
-            lambda: (not self._closed) and self._btn_copy_text.configure(text=orig, bg="#232A3B", fg="#E2E8F0"),
+            lambda: (not self._closed) and self._btn_copy_text.configure(text=orig, bg=ui.BUTTON, fg=ui.TEXT),
         )
         self.canvas.focus_set()
 
@@ -810,24 +667,8 @@ class CaptureOverlay:
         self.canvas.focus_set()
 
     def _refresh_tool_button_styles(self) -> None:
-        active_styles: dict[ToolMode, tuple[str, str, str]] = {
-            "badge": ("#2563EB", "#FFFFFF", "#3B82F6"),
-            "pen": ("#DC2626", "#FFFFFF", "#EF4444"),
-            "highlighter": ("#CA8A04", "#FEF9C3", "#EAB308"),
-        }
-        inactive_fg: dict[ToolMode, str] = {
-            "badge": "#CBD5E1",
-            "pen": "#FCA5A5",
-            "highlighter": "#FDE047",
-        }
-        for m, btn in self._tool_btns.items():
-            if m == self._tool_mode:
-                bg, fg, abg = active_styles[m]
-                btn.configure(bg=bg, fg=fg, activebackground=abg, activeforeground="#FFFFFF")
-            else:
-                btn.configure(bg="#1E2536", fg=inactive_fg[m], activebackground="#2B344A", activeforeground="#FFFFFF")
+        ui.select_tool(self._tool_btns, self._tool_mode)
 
-    # ---------------- 標註互動 ----------------
     def _on_mouse_move(self, event: tk.Event) -> None:
         self._mouse_pos = (event.x, event.y)
         if self.phase != "annotating" or not self.region:
@@ -1061,7 +902,7 @@ class CaptureOverlay:
         dlg = tk.Toplevel(self.top)
         dlg.overrideredirect(True)
         dlg.attributes("-topmost", True)
-        dlg.configure(bg="#2E3A52")
+        dlg.configure(bg=ui.LINE)
 
         dw, dh = int(440 * s), int(120 * s)
         left, top, right, bottom = monitor_bounds(
@@ -1072,14 +913,14 @@ class CaptureOverlay:
         dy = top + (bottom - top - dh) // 3
         dlg.geometry(f"{dw}x{dh}+{dx}+{dy}")
 
-        wrap = tk.Frame(dlg, bg="#151A25", padx=int(18 * s), pady=int(14 * s))
+        wrap = tk.Frame(dlg, bg=ui.PANEL, padx=int(18 * s), pady=int(14 * s))
         wrap.pack(fill="both", expand=True, padx=border_px, pady=border_px)
 
         tk.Label(
             wrap,
             text="圖片檔名（Enter 確定 · Esc 取消 · 留空用預設）",
-            bg="#151A25",
-            fg="#E2E8F0",
+            bg=ui.PANEL,
+            fg=ui.TEXT,
             font=("Microsoft JhengHei UI", 9, "bold"),
             anchor="w",
         ).pack(fill="x", pady=(0, int(8 * s)))
@@ -1088,12 +929,12 @@ class CaptureOverlay:
         entry = tk.Entry(
             wrap,
             textvariable=name_var,
-            bg="#0B0E14",
-            fg="#F8FAFC",
-            insertbackground="#60A5FA",
+            bg=ui.SURFACE,
+            fg=ui.TEXT,
+            insertbackground=ui.ACCENT,
             relief="flat",
-            highlightbackground="#334155",
-            highlightcolor="#3B82F6",
+            highlightbackground=ui.LINE,
+            highlightcolor=ui.ACCENT,
             highlightthickness=border_px,
             font=("Microsoft JhengHei UI", 10),
         )
