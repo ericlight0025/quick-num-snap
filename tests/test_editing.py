@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 from pathlib import Path
+import signal
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
+try:
+    import resource  # 只有 Linux／macOS 有，用來模擬寫到一半磁碟就滿了
+except ImportError:
+    resource = None
+
 from quick_num_snap.annotator import AnnotationSession
 from quick_num_snap.editing import EXTRA_TOOL_KEYS, UNDO_LIMIT, AnnotationEditor, bracket_steps, typed_char
+from quick_num_snap import storage
 from quick_num_snap.storage import (
     layers_json_path_for,
     list_recent_captures,
     load_capture_layers,
+    rename_capture,
     save_capture_pair,
     save_updated_capture_layers,
 )
@@ -541,6 +553,102 @@ class TestAnnotationTools(unittest.TestCase):
         self.assertEqual([i.kind for i in s.items], ["ellipse"])
         self.assertIsNone(s.crop)
         self.assertEqual((s.items[0].x, s.items[0].y), (10.0, 5.0))
+
+
+class TestSaveFailureKeepsOriginal(unittest.TestCase):
+    """存檔中途失敗（磁碟滿、檔案被鎖）時，原圖與圖層都要和存檔前一樣，而且排除問題後可以再存一次。"""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.base = Image.effect_noise((900, 700), 90).convert("RGB")  # 雜訊壓不小，檔案約 1.4 MB
+        self.cap = save_capture_pair(image=self.base, text="", temp_dir=self.dir)
+
+    def files(self) -> dict[str, bytes]:
+        """所有檔案的內容；歸屬紀錄會跟著更新，不算在內。"""
+        return {p.relative_to(self.dir).as_posix(): p.read_bytes()
+                for p in self.dir.rglob("*") if p.is_file() and not p.name.endswith(".owner.json")}
+
+    def edited(self) -> AnnotationSession:
+        session = AnnotationSession()
+        session.add_badge(100, 100)
+        return session
+
+    def assert_can_save_again(self, session: AnnotationSession) -> None:
+        save_updated_capture_layers(self.cap, self.base, session)
+        base, reloaded = load_capture_layers(self.cap)
+        self.assertEqual(base.tobytes(), self.base.tobytes())
+        self.assertEqual(reloaded.to_list(), session.to_list())
+        with Image.open(self.cap.png_path) as saved:
+            self.assertEqual(saved.convert("RGB").tobytes(), session.render_onto_image(self.base).tobytes())
+
+    @unittest.skipUnless(resource, "需要 resource 模組")
+    def test_disk_full_half_way_through_writing(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGXFSZ, signal.signal(signal.SIGXFSZ, signal.SIG_IGN))
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        for name, session in (("沒有標號", AnnotationSession()), ("有標號", self.edited())):
+            with self.subTest(name):
+                before = self.files()
+                resource.setrlimit(resource.RLIMIT_FSIZE, (400_000, hard))
+                try:
+                    with self.assertRaises(OSError):
+                        save_updated_capture_layers(self.cap, self.base, session)
+                finally:
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+                self.assertEqual(self.files(), before)
+        self.assert_can_save_again(self.edited())
+
+    def test_write_failure_at_any_file_changes_nothing(self) -> None:
+        for count in range(3):  # 依序是主圖、底圖、圖層設定
+            with self.subTest(written=count):
+                before = self.files()
+                full = [None] * count + [OSError(errno.ENOSPC, "磁碟已滿")]
+                with patch.object(storage.os, "fsync", side_effect=full), self.assertRaisesRegex(OSError, "磁碟已滿"):
+                    save_updated_capture_layers(self.cap, self.base, self.edited())
+                self.assertEqual(self.files(), before)
+        self.assert_can_save_again(self.edited())
+
+    def test_locked_picture_changes_nothing(self) -> None:
+        save_updated_capture_layers(self.cap, self.base, self.edited())
+        before = self.files()
+        more = self.edited()
+        more.add_badge(300, 300)
+        with patch.object(storage.os, "replace", side_effect=PermissionError("檔案被鎖")), self.assertRaises(OSError):
+            save_updated_capture_layers(self.cap, self.base, more)
+        self.assertEqual(self.files(), before)
+        self.assert_can_save_again(more)
+
+    def test_failure_after_picture_was_replaced_can_be_saved_again(self) -> None:
+        real, calls = os.replace, []
+
+        def lock_second(source, target):
+            calls.append(target)
+            if len(calls) == 2:
+                raise PermissionError("檔案被鎖")
+            real(source, target)
+
+        with patch.object(storage.os, "replace", side_effect=lock_second), self.assertRaises(OSError):
+            save_updated_capture_layers(self.cap, self.base, self.edited())
+        with Image.open(self.cap.png_path) as im:
+            im.load()  # 主圖不論新舊都要是完整的
+        self.assert_can_save_again(self.edited())  # 不可被當成「外部修改過」而拒絕
+
+    @unittest.skipUnless(os.name == "nt", "只有 Windows 有建立時間")
+    def test_renamed_captures_keep_their_order_after_editing(self) -> None:
+        older = rename_capture(self.cap, "較舊的")
+        time.sleep(0.05)
+        rename_capture(save_capture_pair(image=self.base, text="", temp_dir=self.dir), "較新的")
+        created = older.png_path.stat().st_ctime_ns
+        time.sleep(0.05)
+        save_updated_capture_layers(older, self.base, self.edited())
+        self.assertEqual(older.png_path.stat().st_ctime_ns, created)
+        self.assertEqual([c.stem for c in list_recent_captures(self.dir)], ["較新的", "較舊的"])
+        # 同名檔案剛換掉時，NTFS 會自己沿用建立時間；換一個檔名才證明是程式設定的
+        copy = self.dir / "copy"
+        with copy.open("wb") as f:
+            storage._keep_creation_time(older.png_path, f)
+        self.assertEqual(copy.stat().st_ctime_ns, created)
 
 
 if __name__ == "__main__":
