@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from functools import wraps
+from io import BytesIO
 import json
+import os
 import tempfile
 import threading
 from weakref import WeakValueDictionary
@@ -101,6 +103,42 @@ def _atomic_text(path: Path, value: str) -> None:
         finally:
             f.close()
             tmp.unlink(missing_ok=True)
+
+
+def _png_bytes(image: Image.Image) -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _keep_creation_time(original: Path, f) -> None:
+    """Windows：讓取代用的新檔沿用原檔的建立時間；改過名的擷圖靠它排序。"""
+    if os.name != "nt" or not original.exists():
+        return
+    import msvcrt
+    from ctypes import byref, windll, wintypes
+
+    ticks = original.stat().st_ctime_ns // 100 + 116_444_736_000_000_000  # 1601 年起算，單位 100 奈秒
+    created = wintypes.FILETIME(ticks & 0xFFFFFFFF, ticks >> 32)
+    windll.kernel32.SetFileTime(wintypes.HANDLE(msvcrt.get_osfhandle(f.fileno())), byref(created), None, None)
+
+
+def _write_files(folder: Path, files: list[tuple[Path, bytes]]) -> None:
+    """全部先寫成暫存檔，確定都寫得完才依序換上；磁碟滿的時候，任何一個原檔都不會動到。"""
+    temps: list[Path] = []
+    try:
+        for target, data in files:
+            with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+                temps.append(Path(f.name))
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+                _keep_creation_time(target, f)
+        for temp, (target, _data) in zip(temps, files):
+            os.replace(temp, target)
+    finally:
+        for temp in temps:
+            temp.unlink(missing_ok=True)
 
 
 def _parts(png: Path) -> tuple[Path, ...]:
@@ -416,36 +454,33 @@ def save_updated_capture_layers(
     if not owned and _owner(cap.png_path).exists():
         raise OSError("檔案已由外部修改，為避免覆蓋請改用新的擷圖")
     items_list = session.to_list()
-    if not items_list:
-        clean_img = base_image.convert("RGB")
-        clean_img.save(cap.png_path, format="PNG")
-        for extra in (raw_path, json_path):
-            try:
-                extra.unlink(missing_ok=True)
-            except OSError:
-                pass
+    # 主圖排第一個：它最可能被看圖軟體鎖住，這時其他檔案都還沒動。
+    if items_list:
+        final_img = session.render_onto_image(base_image)
+        files = [(cap.png_path, _png_bytes(final_img))]
+        if not raw_path.exists():
+            files.append((raw_path, _png_bytes(base_image.convert("RGB"))))
+        payload = {
+            "version": 1,
+            "badge_color": session.badge_color,
+            "items": items_list,
+        }
+        files.append((json_path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")))
+    else:
+        final_img = base_image.convert("RGB")
+        files = [(cap.png_path, _png_bytes(final_img))]
+    try:
+        _write_files(_layers_dir(temp_dir), files)
+        if not items_list:
+            for extra in (raw_path, json_path):
+                try:
+                    extra.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    finally:
+        # 中途失敗也要更新歸屬，不然之後會被當成「外部修改過」，再也不能存。
         if owned:
             _record_owned(cap.png_path)
-        return clean_img
-
-    _layers_dir(temp_dir)
-    if not raw_path.exists():
-        base_image.convert("RGB").save(raw_path, format="PNG")
-
-    payload = {
-        "version": 1,
-        "badge_color": session.badge_color,
-        "items": items_list,
-    }
-    json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-    final_img = session.render_onto_image(base_image)
-    final_img.save(cap.png_path, format="PNG")
-    if owned:
-        _record_owned(cap.png_path)
     return final_img
 
 
