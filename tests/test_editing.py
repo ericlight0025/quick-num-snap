@@ -555,6 +555,63 @@ class TestAnnotationTools(unittest.TestCase):
         ed.finish_gesture()  # 拖到一半切換圖片：放棄
         self.assertIsNone(ed.snip_request)
 
+    def eraser(self) -> AnnotationEditor:
+        ed = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
+        for x in (100, 200, 300):
+            ed.session.add_stroke("pen", [(x, 50), (x, 250)])
+        ed.set_tool("eraser")
+        return ed
+
+    def test_eraser_click_removes_one_whole_annotation(self) -> None:
+        ed = self.eraser()
+        self.drag(ed, (150, 150), (150, 150))  # 點空白處：不算修改
+        self.assertEqual((ed.revision, ed.undo_count, len(ed.session.items)), (0, 0, 3))
+        self.drag(ed, (200, 60), (200, 60))
+        self.assertEqual([i.x for i in ed.session.items], [100, 300])
+        self.assertEqual((ed.last_change, ed.undo_count, ed.selected), ("erase", 1, None))
+        ed.undo()
+        self.assertEqual([i.x for i in ed.session.items], [100, 200, 300])
+
+    def test_eraser_fast_drag_is_one_undo_step(self) -> None:
+        ed = self.eraser()
+        ed.press(20, 150)
+        self.assertTrue(ed.drag_to(250, 150))  # 一次移動跨過兩筆，中間沒有取樣點
+        self.assertFalse(ed.drag_to(260, 150))
+        self.assertEqual((ed.revision, len(ed.session.items)), (0, 1))  # 放開才算一次修改
+        ed.release()
+        self.assertEqual((ed.revision, ed.undo_count, [i.x for i in ed.session.items]), (1, 1, [300]))
+        ed.undo()
+        self.assertEqual(len(ed.session.items), 3)
+
+    def test_eraser_click_keeps_what_is_underneath(self) -> None:
+        ed = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
+        ed.session.add_shape("mosaic", (50, 50), (300, 250))
+        ed.session.add_stroke("pen", [(100, 100), (200, 100)])
+        ed.set_tool("eraser")
+        self.drag(ed, (150, 100), (156, 103))  # 點擊時手抖，底下的馬賽克要留著
+        self.assertEqual([i.kind for i in ed.session.items], ["mosaic"])
+        self.drag(ed, (20, 100), (100, 100))  # 從外面拖進去才擦掉
+        self.assertEqual(ed.session.items, [])
+        # 拖過兩筆交叉的線，兩筆都擦掉
+        ed.session.add_stroke("pen", [(100, 50), (200, 150)])
+        ed.session.add_stroke("pen", [(200, 50), (100, 150)])
+        self.drag(ed, (150, 20), (150, 100))
+        self.assertEqual(ed.session.items, [])
+
+    def test_eraser_interrupted_and_keeps_crop(self) -> None:
+        ed = self.eraser()
+        ed.session.set_crop((10, 10, 400, 280), 600, 300)
+        ed.press(100, 150)
+        ed.drag_to(210, 150)
+        ed.undo()  # 擦到一半按復原：全部放回，不留紀錄
+        ed.drag_to(400, 150)
+        ed.release()
+        self.assertEqual((len(ed.session.items), ed.revision, ed.undo_count), (3, 0, 0))
+        ed.press(100, 150)
+        ed.set_tool("badge")  # 擦到一半切換工具：已擦掉的照樣算一次修改
+        self.assertEqual((len(ed.session.items), ed.undo_count), (2, 1))
+        self.assertEqual(ed.session.crop, (10, 10, 400, 280))
+
     def test_crop_is_undoable_and_kept_out_of_layers(self) -> None:
         base = Image.new("RGB", (600, 300), "white")
         ed = new_editor()
