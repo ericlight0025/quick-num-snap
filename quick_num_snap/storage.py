@@ -451,8 +451,11 @@ def save_updated_capture_layers(
     cap: SavedCapture,
     base_image: Image.Image,
     session: AnnotationSession,
+    rendered: Image.Image | None = None,
 ) -> Image.Image:
-    """在編輯視窗移動/增刪圖層後重新合成 .png；若標號已全部清空則回收多餘的底圖複本。"""
+    """在編輯視窗移動/增刪圖層後重新合成 .png；若標號已全部清空則回收多餘的底圖複本。
+
+    rendered：呼叫端已合成好的圖片，不必再合成一次。"""
     temp_dir = cap.png_path.parent
     raw_path = raw_image_path_for(temp_dir, cap.stem)
     json_path = layers_json_path_for(temp_dir, cap.stem)
@@ -465,7 +468,7 @@ def save_updated_capture_layers(
     items_list = session.to_list()
     # 主圖排第一個：它最可能被看圖軟體鎖住，這時其他檔案都還沒動。
     if items_list:
-        final_img = session.render_onto_image(base_image)
+        final_img = rendered if rendered is not None else session.render_onto_image(base_image)
         files = [(cap.png_path, _png_bytes(final_img))]
         if not raw_path.exists():
             files.append((raw_path, _png_bytes(base_image.convert("RGB"))))

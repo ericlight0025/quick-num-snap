@@ -14,6 +14,7 @@ from . import __version__, studio as ui
 from .annotator import (
     DEFAULT_STROKE_COLORS, AnnotationSession, TextStyle, normalize_hex_color, stroke_width_for,
 )
+from .background_job import LatestJob
 from .config import AppConfig
 from .editing import ARROW_KEYS, DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .input_dialog import ask_text
@@ -60,10 +61,19 @@ _REDACTING_CHANGES = tuple(t.mode for t in TOOLS if t.redacts)
 _REDACT_REMINDER = "　注意：.txt 與 .layers 原圖仍有完整內容，請只分享圖片"
 _REMINDER_MS = 6000
 _STATUS_MS = 2200
+_SAVE_POLL_MS = 30
 
 # 底部快捷鍵列列出所有進階工具
 _SHORTCUTS_TEXT = "   ·   ".join((
     "數字鍵直接標記", " ".join(f"{t.keys[0].upper()} {t.short}" for t in EXTRA_TOOLS), "滾輪縮放", "Ctrl+Z 復原"))
+
+
+def _thumbnail_image(image: Image.Image, box: tuple[int, int]) -> Image.Image:
+    im = image.convert("RGB")
+    im.thumbnail(box, Image.Resampling.LANCZOS)
+    framed = Image.new("RGB", box, (21, 21, 25))
+    framed.paste(im, ((box[0] - im.width) // 2, (box[1] - im.height) // 2))
+    return framed
 
 
 class HistoryWindow:
@@ -127,6 +137,8 @@ class HistoryWindow:
 
         self._front_timer: str | None = None
         self._status_timer: str | None = None
+        self._save_timer: str | None = None
+        self._saver = LatestJob("LayerSave")
         self.win = tk.Toplevel(self.root)
         self.win.bind("<Destroy>", self._cancel_timers, add="+")
         self.win.title("Quick Num Snap")
@@ -175,9 +187,10 @@ class HistoryWindow:
 
     def _cancel_timers(self, event: tk.Event) -> None:
         if event.widget is self.win:
-            for timer in (self._front_timer, self._status_timer):
+            for timer in (self._front_timer, self._status_timer, self._save_timer):
                 if timer:
                     self.win.after_cancel(timer)
+            self._saver.join()
 
     def bring_to_front(self) -> None:
         if not self.win.winfo_exists():
@@ -450,6 +463,7 @@ class HistoryWindow:
             if idx is None or idx >= len(self.captures) or self.captures[idx] is not cap:
                 self._flash_status("目前擷圖已變更，請重新選取後改名", is_error=True)
                 return None
+            self._saver.wait()  # 改名會移動檔案，先等背景存檔寫完
             try:
                 updated = rename_capture(cap, raw_new.strip())
             except (ValueError, FileExistsError, OSError) as exc:
@@ -525,8 +539,10 @@ class HistoryWindow:
             return "昨天"
         return d.strftime("%m/%d")
 
+    def _thumb_box(self) -> tuple[int, int]:
+        return int(65 * self.ui_scale), int(44 * self.ui_scale)
+
     def _get_thumbnail(self, cap: SavedCapture) -> tuple[ImageTk.PhotoImage | None, tuple[int, int]]:
-        s = self.ui_scale
         try:
             mtime = cap.png_path.stat().st_mtime
         except OSError:
@@ -535,15 +551,11 @@ class HistoryWindow:
         cached = self._thumb_cache.get(key)
         if cached is not None:
             return cached
-        box_w, box_h = int(65 * s), int(44 * s)
+        self._saver.join()  # Windows 上讀到一半的檔案不能被取代，會讓背景存檔失敗
         try:
             with open_png(cap.png_path) as im:
                 orig_size = im.size
-                im = im.convert("RGB")
-                im.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
-                canvas_img = Image.new("RGB", (box_w, box_h), (21, 21, 25))
-                canvas_img.paste(im, ((box_w - im.width) // 2, (box_h - im.height) // 2))
-            tk_img = ImageTk.PhotoImage(canvas_img)
+                tk_img = ImageTk.PhotoImage(_thumbnail_image(im, self._thumb_box()))
         except Exception as exc:
             logger.debug("建立縮圖失敗 %s：%s", cap.png_path, exc)
             return None, (0, 0)
@@ -722,6 +734,7 @@ class HistoryWindow:
         self._edit.finish_gesture()
         # 剪貼簿可能已放著新擷圖，結算舊圖時不覆寫。
         self._apply(sync_clipboard=False)
+        self._saver.wait()  # 接下來會換圖、改檔或結束程式，要先確定已寫入
         self._auto_save_text_quietly()
 
     def _on_card_click(self, idx: int) -> None:
@@ -1037,15 +1050,21 @@ class HistoryWindow:
                                            duration_ms: int = _STATUS_MS) -> None:
         if self._selected_capture_idx is None or self._base_img is None:
             return
-        cap = self.captures[self._selected_capture_idx]
-        try:
-            final_img = save_updated_capture_layers(cap, self._base_img, self._session)
-        except Exception as exc:  # 磁碟已滿、檔案被鎖或被外部改掉：畫面保留修改，明確告知未存檔
-            logger.exception("儲存圖層失敗 (%s)", cap.stem)
-            self._flash_status(f"圖層未能存檔：{exc}", is_error=True)
-            return
-        self._invalidate_thumb_cache_for(cap.png_path)
-        self._update_card(self._selected_capture_idx, len(self._session.items))
+        cap, base = self.captures[self._selected_capture_idx], self._base_img
+        # 合成與剪貼簿在這裡完成，馬上按 Ctrl+V 就是最新的圖；最花時間的 PNG 壓縮與寫檔交給背景。
+        # 圖層用副本，存檔期間可以繼續編輯。連續修改時，還沒開始寫的舊版會直接被新版取代。
+        final_img = self._session.render_onto_image(base)
+        layers = self._session.snapshot()
+        box = self._thumb_box()
+
+        def _save() -> tuple[float, Image.Image]:
+            save_updated_capture_layers(cap, base, layers, final_img)
+            return cap.png_path.stat().st_mtime, _thumbnail_image(final_img, box)
+
+        self._saver.submit(_save, lambda result, exc: self._on_layers_saved(cap, len(layers.items),
+                                                                             final_img.size, result, exc))
+        if self._save_timer is None:
+            self._save_timer = self.win.after(_SAVE_POLL_MS, self._poll_saves)
         self._update_file_meta_label(cap)
         if not sync_clipboard:
             return
@@ -1054,7 +1073,23 @@ class HistoryWindow:
             self._flash_status(msg, is_error=False, duration_ms=duration_ms)
         else:
             logger.warning("更新圖層後寫入剪貼簿失敗 (%s)", cap.stem)
-            self._flash_status("圖層已存檔，但剪貼簿忙碌未同步（請點「複製圖片」重試）", is_error=True)
+            self._flash_status("剪貼簿忙碌未同步（請點「複製圖片」重試），圖層仍會存檔", is_error=True)
+
+    def _poll_saves(self) -> None:
+        self._save_timer = self.win.after(_SAVE_POLL_MS, self._poll_saves) if self._saver.deliver() else None
+
+    def _on_layers_saved(self, cap: SavedCapture, layer_count: int, size: tuple[int, int],
+                         result: tuple[float, Image.Image] | None, exc: Exception | None) -> None:
+        if exc is not None or result is None:  # 磁碟已滿、檔案被鎖或被外部改掉：畫面保留修改，明確告知未存檔
+            logger.error("儲存圖層失敗 (%s)", cap.stem, exc_info=exc)
+            self._flash_status(f"圖層未能存檔：{exc}", is_error=True)
+            return
+        if self._saver.busy:
+            return  # 後面還有更新的版本正在寫入同一個檔案，等它完成再更新卡片
+        mtime, thumb = result
+        self._invalidate_thumb_cache_for(cap.png_path)
+        self._thumb_cache[(str(cap.png_path), mtime)] = (ImageTk.PhotoImage(thumb), size)
+        self._update_card(next((i for i, c in enumerate(self.captures) if c is cap), None), layer_count)
 
     def _draw_live_stroke_in_editor(self) -> None:
         stroke = self._edit.stroke
@@ -1207,6 +1242,7 @@ class HistoryWindow:
         if image is None:
             self._flash_status("框選範圍在裁切範圍外，沒有擷取", is_error=True)
             return
+        self._saver.wait()  # 新增一張可能會清理最舊的擷圖，先讓目前這張寫完
         try:
             saved = save_capture_pair(image, "", self.config.resolved_temp_dir(), max_items=self.config.max_temp_items)
         except OSError as exc:

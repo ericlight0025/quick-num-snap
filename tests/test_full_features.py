@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageTk
 
 from quick_num_snap import studio as ui
-from quick_num_snap.capture_overlay import CaptureOverlay
+from quick_num_snap.background_job import LatestJob
+from quick_num_snap.capture_overlay import CaptureOverlay, _uncovered
 from quick_num_snap.config import AppConfig
 from quick_num_snap.history_window import HistoryWindow
 from quick_num_snap.ocr_engine import OcrOutcome, WindowsOcrWorker
@@ -37,6 +40,18 @@ class UiTestCase(unittest.TestCase):
                 p = patch(f"quick_num_snap.{mod}.{name}", side_effect=lambda v, s=sink: (s.append(v), True)[1])
                 p.start()
                 self.addCleanup(p.stop)
+        # 編輯視窗在背景存檔。操作後先等它寫完，測試才能直接檢查檔案；要測「存檔途中」時設為 False。
+        self.wait_for_saves = True
+        self._savers: set[LatestJob] = set()
+        submit = LatestJob.submit
+
+        def _tracked(saver: LatestJob, *args) -> None:
+            self._savers.add(saver)
+            submit(saver, *args)
+
+        p = patch.object(LatestJob, "submit", _tracked)
+        p.start()
+        self.addCleanup(p.stop)
         self.root = tk.Tk()
         self.root.withdraw()
         self.errors: list[BaseException] = []
@@ -68,6 +83,12 @@ class UiTestCase(unittest.TestCase):
         except tk.TclError:
             pass  # 測試「結束常駐」時程式已自行關閉
 
+    def settle(self) -> None:
+        self.root.update()
+        if self.wait_for_saves:
+            for saver in self._savers:
+                saver.wait()
+
     def click(self, w: tk.Misc, x: float, y: float, button: int = 1) -> None:
         self.drag(w, (x, y), (x, y), button=button)
 
@@ -81,7 +102,7 @@ class UiTestCase(unittest.TestCase):
                 w.event_generate(f"<B{button}-Motion>", x=int(x), y=int(y), state=held)
         if w.winfo_exists():  # 右鍵取消會立即關閉擷圖畫面
             w.event_generate(f"<ButtonRelease-{button}>", x=int(b[0]), y=int(b[1]), state=held)
-        self.root.update()
+        self.settle()
 
     def key(self, w: tk.Misc, *keys: str, state: int = 0) -> None:
         w.focus_force()
@@ -90,11 +111,12 @@ class UiTestCase(unittest.TestCase):
             w.event_generate(f"<KeyPress-{k}>", state=state)
             if w.winfo_exists():  # Enter／Esc 可能已關閉視窗
                 w.event_generate(f"<KeyRelease-{k}>", state=state)
-        self.root.update()
+        self.settle()
 
     def wheel(self, w: tk.Misc, x: float, y: float, up: bool = True, state: int = 0) -> None:
         w.event_generate("<MouseWheel>", x=int(x), y=int(y), delta=120 if up else -120, state=state)
         w.update()
+        self.settle()
 
 
 class TestOverlayFeatures(UiTestCase):
@@ -131,6 +153,36 @@ class TestOverlayFeatures(UiTestCase):
             self.key(ov.canvas, key)
             self.assertEqual(ov.edit.tool, "badge")
         ov._cancel()
+
+    def test_live_selection_shows_exact_bright_area(self) -> None:
+        """框選時只改寫有變動的部分；不論怎麼拉，範圍內都是原亮度、範圍外都是變暗。"""
+        screen = Image.merge("RGB", [Image.linear_gradient("L").resize((320, 240)).rotate(a) for a in (0, 90, 180)])
+        with patch("quick_num_snap.capture_overlay.grab_virtual_screen", return_value=(screen, (0, 0, 320, 240))):
+            ov = CaptureOverlay(self.root, self.cfg, WindowsOcrWorker())
+
+        def expect(area) -> None:
+            want = ov.dim_img.copy()
+            if area:
+                want.paste(screen.crop(area), area[:2])
+            shown = ImageTk.getimage(ov._dim_tk).convert("RGB")
+            self.assertIsNone(ImageChops.difference(shown, want).getbbox(), area)
+
+        for area in ((50, 50, 60, 60), (50, 50, 300, 200), (50, 50, 120, 230), (20, 10, 50, 50), (200, 100, 310, 220),
+                     (0, 0, 320, 240), (100, 80, 180, 160)):
+            ov._draw_live_selection(*area)
+            expect(area)
+        ov._draw_live_selection(5, 5, 6, 6)
+        expect(None)
+        self.drag(ov.canvas, (100, 100), (104, 104))  # 太小的框選會取消，亮的部分也要還原
+        self.assertEqual(ov.phase, "selecting")
+        expect(None)
+        ov._cancel()
+
+    def test_uncovered_strips(self) -> None:
+        self.assertEqual(_uncovered(None, (0, 0, 9, 9)), [])
+        self.assertEqual(_uncovered((0, 0, 9, 9), None), [(0, 0, 9, 9)])
+        self.assertEqual(_uncovered((0, 0, 9, 9), (0, 0, 9, 9)), [])
+        self.assertEqual(_uncovered((0, 0, 12, 9), (0, 0, 10, 9)), [(10, 0, 12, 9)])
 
     def test_selection_reverse_drag_tiny_and_ctrl_a(self) -> None:
         ov = self.open(select=False)
@@ -727,7 +779,8 @@ class TestEditorFeatures(UiTestCase):
             self.click(self.c, *self.at(100, 100))
         self.assertIn("未能存檔", hw._status_var.get())
         self.assertIn("磁碟已滿", hw._status_var.get())
-        self.assertEqual((self.on_disk(), self.images), ([], []))  # 存檔失敗時不更新剪貼簿
+        self.assertEqual(self.on_disk(), [])
+        self.assertEqual(len(self.images), 1)  # 剪貼簿不等存檔；存檔失敗時至少還能貼上最新的圖
         with patch("quick_num_snap.history_window.copy_image_to_clipboard", return_value=False):
             self.click(self.c, *self.at(200, 100))
         self.assertIn("剪貼簿忙碌", hw._status_var.get())
@@ -939,6 +992,101 @@ class TestEditorFeatures(UiTestCase):
         hw.flush_pending_edits()
         self.assertEqual(self.on_disk(), ["42"])
         self.assertEqual(self.images, [])
+
+    def _slow_save(self) -> tuple[threading.Event, threading.Event, list[int]]:
+        """讓存檔停在半途：回傳（已開始、放行、每次寫入的圖層數）。"""
+        from quick_num_snap.history_window import save_updated_capture_layers as real
+
+        started, release, written = threading.Event(), threading.Event(), []
+
+        def _save(cap, base, session, rendered=None):
+            started.set()
+            release.wait(10)
+            written.append(len(session.items))
+            return real(cap, base, session, rendered)
+
+        p = patch("quick_num_snap.history_window.save_updated_capture_layers", side_effect=_save)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(release.set)
+        self.wait_for_saves = False
+        return started, release, written
+
+    def test_editing_continues_while_saving_and_last_version_wins(self) -> None:
+        hw = self.open()
+        started, release, written = self._slow_save()
+        self.click(self.c, *self.at(50, 50))
+        self.assertTrue(started.wait(5))
+        for x in (150, 250, 350):  # 第一次存檔還卡著，照樣可以繼續標
+            self.click(self.c, *self.at(x, 50))
+        self.assertEqual(len(hw._session.items), 4)
+        self.assertEqual(len(self.images), 4)  # 剪貼簿不等存檔
+        self.assertEqual(written, [])
+        release.set()
+        hw._saver.wait()
+        self.assertEqual(written, [1, 4])  # 中間兩版直接被最後一版取代，副本也不受後來的編輯影響
+        self.assertEqual(self.on_disk(), ["1", "2", "3", "4"])
+        self.assertEqual(hw._card_widgets[0]["pill"].cget("text"), " 4 ")
+        with Image.open(hw.captures[0].png_path) as im:
+            self.assertIsNone(ImageChops.difference(im.convert("RGB"), self.images[-1]).getbbox())
+
+    def test_switching_image_or_renaming_waits_for_background_save(self) -> None:
+        hw = self.open(("甲", "乙"))
+        first = hw._selected_capture_idx
+        started, release, _ = self._slow_save()
+        self.click(self.c, *self.at(50, 50))
+        self.assertTrue(started.wait(5))
+        threading.Timer(0.2, release.set).start()
+        hw._on_card_click(1 - first)
+        self.assertEqual(hw._session.items, [])
+        self.assertEqual(len(load_capture_layers(hw.captures[first])[1].items), 1)
+        hw._on_card_click(first)
+        self.assertEqual(len(hw._session.items), 1)
+
+        started.clear()
+        release.clear()
+        self.click(self.c, *self.at(150, 50))
+        self.assertTrue(started.wait(5))
+        hw._prompt_rename()
+        dlg = next(w for w in hw.win.winfo_children() if isinstance(w, tk.Toplevel))
+        entry = TestOverlayFeatures.find(dlg, tk.Entry)
+        entry.delete(0, "end")
+        entry.insert(0, "改名後")
+        threading.Timer(0.2, release.set).start()
+        self.key(entry, "Return")
+        renamed = hw.captures[first]
+        self.assertEqual(renamed.stem, "改名後")
+        self.assertEqual(len(load_capture_layers(renamed)[1].items), 2)
+
+    def test_no_garbage_collection_in_background_thread(self) -> None:
+        """背景回收到 Tk 圖片會等主執行緒，主執行緒又在等背景存檔：兩邊互等會讓編輯視窗卡死。"""
+        saver, seen = LatestJob("test"), []
+        self.assertTrue(gc.isenabled())
+        for _ in range(20):
+            saver.submit(lambda: seen.append(gc.isenabled()), lambda _r, exc: self.assertIsNone(exc))
+        saver.wait()
+        self.assertTrue(seen)
+        self.assertFalse(any(seen))
+        self.assertTrue(gc.isenabled())
+
+    def test_background_save_result_appears_without_further_input(self) -> None:
+        hw = self.open()
+        self.wait_for_saves = False
+        self.click(self.c, *self.at(50, 50))
+        done = tk.BooleanVar(self.root, False)
+
+        def _check(left: int = 200) -> None:
+            if hw._card_widgets[0]["pill"] is not None or not left:
+                done.set(True)
+            else:
+                self.root.after(20, _check, left - 1)
+
+        _check()
+        self.root.wait_variable(done)
+        self.assertEqual(hw._card_widgets[0]["pill"].cget("text"), " 1 ")
+        self.root.after(80, lambda: done.set(True))
+        self.root.wait_variable(done)
+        self.assertIsNone(hw._save_timer)  # 沒有存檔時不持續輪詢
 
     def test_undo_during_stroke_or_drag_and_after_reload(self):
         hw = self.open()
