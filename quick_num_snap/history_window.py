@@ -11,7 +11,9 @@ from typing import Callable
 from PIL import Image, ImageTk
 
 from . import __version__, studio as ui
-from .annotator import DEFAULT_STROKE_COLORS, AnnotationSession, ToolMode, normalize_hex_color, stroke_width_for
+from .annotator import (
+    DEFAULT_STROKE_COLORS, AnnotationSession, TextStyle, ToolMode, normalize_hex_color, stroke_width_for,
+)
 from .config import AppConfig
 from .editing import DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .logging_utils import get_logger
@@ -72,7 +74,7 @@ _TOOL_HINTS = {
     "hlrect": "醒目提示方框：拖曳蓋上半透明黃色，底下的字仍看得到，按住 Shift 畫正方形",
     "arrow": "箭頭：從起點拖到目標，按住 Shift 鎖定 45 度",
     "line": "線條：拖曳畫直線，按住 Shift 鎖定 45 度",
-    "text": "文字：點空白處輸入說明文字（可打中文），雙擊文字可修改",
+    "text": "文字：點空白處輸入說明文字（可打中文），可選簡單或鮮豔樣式，雙擊文字可修改",
     "mosaic": "馬賽克：拖曳蓋住要遮的個資",
     "crop": "裁切：拖曳選出要保留的範圍，單點一下取消裁切，Ctrl+Z 可復原",
     "snip": "擷取成新圖：在圖片上拖曳框選，放開後另存成新的一張，原圖不變",
@@ -137,6 +139,7 @@ class HistoryWindow:
         self._tool_btns: dict[ToolMode, tk.Button] = {}
         self._mouse_canvas_pos: tuple[int, int] = (200, 150)
         self._text_dialog: tk.Toplevel | None = None
+        self._text_style: TextStyle | None = None  # 上次新增文字用的樣式，下一個沿用
 
         self._front_timer: str | None = None
         self._status_timer: str | None = None
@@ -1210,7 +1213,12 @@ class HistoryWindow:
         request = self._edit.text_request
         if request is not None:
             self._edit.text_request = None
-            self._prompt_text("新增文字方塊", "", lambda text, at=request: self._edit.add_text(text, *at))
+
+            def add(text: str, style: TextStyle | None) -> None:
+                self._text_style = style
+                self._edit.add_text(text, *request, style=style)
+
+            self._prompt_text("新增文字方塊", "", self._text_style, add)
 
     def _on_canvas_double_click(self, event: tk.Event) -> None:
         """雙擊文字方塊修改內容（橡皮擦以外的工具皆可）。
@@ -1226,8 +1234,8 @@ class HistoryWindow:
         self._edit.finish_gesture()
         self._edit.text_request = None
         item = self._session.items[hit]
-        self._prompt_text("修改文字方塊（清空即刪除）", item.text,
-                          lambda text, it=item: self._edit.set_text(self._session.items.index(it), text)
+        self._prompt_text("修改文字方塊（清空即刪除）", item.text, item.style,
+                          lambda text, style, it=item: self._edit.set_text(self._session.items.index(it), text, style)
                           if it in self._session.items else False)
 
     def _text_dialog_open(self) -> bool:
@@ -1237,8 +1245,9 @@ class HistoryWindow:
         except tk.TclError:
             return False
 
-    def _prompt_text(self, title: str, initial: str, on_ok: Callable[[str], object]) -> None:
-        """文字方塊輸入框：可用輸入法打中文，Enter 確定、Esc 取消。"""
+    def _prompt_text(self, title: str, initial: str, style: TextStyle | None,
+                     on_ok: Callable[[str, TextStyle | None], object]) -> None:
+        """文字方塊輸入框：可用輸入法打中文，並選擇簡單或鮮豔樣式；Enter 確定、Esc 取消。"""
         s = self.ui_scale
         border_px = max(1, int(round(s)))
         cap_idx = self._selected_capture_idx
@@ -1264,13 +1273,14 @@ class HistoryWindow:
         entry.pack(fill="x", ipady=int(4 * s))
         row = tk.Frame(wrap, bg=ui.PANEL)
         row.pack(fill="x", pady=(int(10 * s), 0))
+        chosen_style = ui.text_style_picker(row, s, style, entry.focus_set)
 
         def close(apply: bool) -> None:
             text = value.get()
             dlg.destroy()
             # 輸入期間切換到別張擷圖時，不把文字加到另一張圖上。
             if apply and cap_idx == self._selected_capture_idx and self._base_img is not None:
-                on_ok(text)
+                on_ok(text, chosen_style())
                 self._apply()
             self.editor_canvas.focus_set()
 

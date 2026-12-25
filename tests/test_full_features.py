@@ -994,6 +994,53 @@ class TestEditorFeatures(UiTestCase):
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow"])
 
+    def test_text_dialog_picks_simple_or_vivid_style(self) -> None:
+        hw, c = self.open(), self.c
+
+        def dialog() -> tuple[tk.Entry, dict[str, tk.Button]]:
+            hw._text_dialog.update()
+            self.assert_buttons_fit(hw._text_dialog, ["簡單", "鮮豔", "確定", "取消"])
+            entry, buttons, pending = None, {}, [hw._text_dialog]
+            while pending:
+                w = pending.pop()
+                pending.extend(w.winfo_children())
+                if isinstance(w, tk.Entry):
+                    entry = w
+                elif isinstance(w, tk.Button):
+                    buttons[w.cget("text")] = w
+            return entry, buttons
+
+        def styles() -> list[str | None]:
+            return [i.style for i in load_capture_layers(hw.captures[0])[1].items]
+
+        self.key(c, "t")
+        self.click(c, *self.at(120, 80))
+        entry, buttons = dialog()
+        self.assertEqual(buttons["Aa 簡單"].cget("bg"), ui.SELECT)  # 預設維持原本的樣式
+        entry.insert(0, "重點")
+        buttons["Aa 鮮豔"].invoke()
+        self.assertEqual(entry.get(), "重點")
+        buttons["確定 (Enter)"].invoke()
+        self.assertEqual(styles(), ["vivid"])
+
+        # 下一個文字沿用上次的樣式；按取消不會改變
+        self.click(c, *self.at(300, 200))
+        _entry, buttons = dialog()
+        self.assertEqual(buttons["Aa 鮮豔"].cget("bg"), ui.SELECT)
+        buttons["Aa 簡單"].invoke()
+        buttons["取消 (Esc)"].invoke()
+        self.assertEqual((styles(), hw._text_style), (["vivid"], "vivid"))
+
+        # 雙擊既有文字可以換樣式，Ctrl+Z 復原
+        for _ in range(2):
+            self.click(c, *self.at(120, 80))
+        _entry, buttons = dialog()
+        buttons["Aa 簡單"].invoke()
+        buttons["確定 (Enter)"].invoke()
+        self.assertEqual(styles(), [None])
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(styles(), ["vivid"])
+
     def test_filled_boxes_and_line_save_from_editor(self) -> None:
         hw, c = self.open(), self.c
         for key, a, b in (("f", (50, 50), (150, 120)), ("y", (200, 50), (300, 120)), ("l", (50, 200), (200, 160))):
