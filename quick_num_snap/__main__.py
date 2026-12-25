@@ -21,7 +21,7 @@ from .hotkey_settings import HotkeySettingsDialog
 from .logging_utils import get_logger, setup_logging
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
 from .pin_window import PinWindow
-from .storage import SavedCapture, list_recent_captures, load_last_region, save_last_region
+from .storage import SavedCapture, list_recent_captures, load_last_region, open_png, save_last_region
 from .win32_bridge import (
     SingleInstanceMutex,
     Win32TrayAndHotkeyHost,
@@ -296,7 +296,7 @@ class QuickNumSnapApp:
                 self._tray_host.show_balloon("Quick Num Snap", "還沒有擷圖可以釘選，請先按 PrintScreen 擷一張。")
             return None
         try:
-            with Image.open(caps[0].png_path) as im:
+            with open_png(caps[0].png_path) as im:
                 image = im.convert("RGB")
         except OSError as exc:
             logger.warning("讀取最新擷圖失敗：%s", exc)

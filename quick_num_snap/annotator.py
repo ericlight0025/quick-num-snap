@@ -27,6 +27,7 @@ KNOWN_KINDS = ("badge", "number", "text") + POINT_KINDS
 # 裁切範圍以特殊項目存進圖層清單（舊版讀到時因沒有文字會直接略過，不影響舊版開檔）。
 CROP_KIND = "crop"
 SHAPE_DEFAULT_HEX = "#EF4444"
+MAX_LOADED_TEXT_LEN = 1000  # 圖層檔裡單一文字的上限，避免損壞的檔案耗盡記憶體
 
 # 文字方塊樣式：None 是「簡單」（白底紅框標籤），vivid 是「鮮豔」（粗體亮橘字加白邊，沒有底框）。
 TextStyle = Literal["vivid"]
@@ -120,6 +121,13 @@ def mosaic_block_for(scale: float) -> int:
     return max(4, int(round(10 * max(0.4, min(3.5, float(scale))))))
 
 
+def _finite(value: object) -> float:
+    number = float(value)  # type: ignore[arg-type]
+    if not math.isfinite(number):
+        raise ValueError(f"座標或大小不是有效數字：{value}")
+    return number
+
+
 def _bbox(points) -> tuple[float, float, float, float]:
     xs = [p[0] for p in points]
     ys = [p[1] for p in points]
@@ -207,13 +215,13 @@ class AnnotationItem:
             pts = []
             for pt in raw_pts:
                 if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                    pts.append((float(pt[0]), float(pt[1])))
+                    pts.append((_finite(pt[0]), _finite(pt[1])))
         item = cls(
             kind=kind_val,
-            text=str(raw.get("text", "")),
-            x=float(raw.get("x", 0.0)),
-            y=float(raw.get("y", 0.0)),
-            scale=float(raw.get("scale", 1.0)),
+            text=str(raw.get("text", ""))[:MAX_LOADED_TEXT_LEN],
+            x=_finite(raw.get("x", 0.0)),
+            y=_finite(raw.get("y", 0.0)),
+            scale=_finite(raw.get("scale", 1.0)),
             badge_num=int(b_num) if b_num is not None else None,
             points=pts,
             color=str(raw["color"]) if raw.get("color") else None,
@@ -222,6 +230,21 @@ class AnnotationItem:
         if item.has_points() and item.points:
             item.recompute_center_from_points()
         return item
+
+    def limit_to(self, width: float, height: float) -> None:
+        """把座標限制在圖片附近，避免損壞的圖層檔要求極大的繪圖空間。
+
+        正常圖層的中心在圖片內、大小不超過圖片，因此端點最多超出圖片半張，不會被這裡改到。
+        """
+        if self.points:
+            mx, my = width / 2.0, height / 2.0
+            limited = [(max(-mx, min(width + mx, x)), max(-my, min(height + my, y))) for x, y in self.points]
+            if limited != self.points:
+                self.points = limited
+                self.recompute_center_from_points()
+        else:
+            self.x = max(0.0, min(float(width), self.x))
+            self.y = max(0.0, min(float(height), self.y))
 
 
 @lru_cache(maxsize=256)
@@ -557,6 +580,7 @@ class AnnotationSession:
         self.crop: tuple[int, int, int, int] | None = None
         # 畫面顯示馬賽克時取樣的底圖（輸出時以 render_onto_image 收到的底圖為準）。
         self.base_image: Image.Image | None = None
+        self.skipped_layers: int = 0  # 從檔案載入時因內容損壞而略過的圖層數
 
     def next_badge_number(self) -> int:
         used = {item.badge_num for item in self.items if item.kind == "badge" and item.badge_num is not None}
@@ -773,21 +797,36 @@ class AnnotationSession:
             out.append({"kind": CROP_KIND, "text": "", "points": [[x0, y0], [x1, y1]]})
         return out
 
-    def load_list(self, raw_items: list[dict]) -> None:
+    def load_list(self, raw_items: list[dict], size: tuple[int, int] | None = None) -> int:
+        """載入圖層，回傳因內容損壞而略過的數量。size 是圖片大小，從檔案讀取時用來限制座標範圍。"""
         self.items = []
         self.crop = None
+        skipped = 0
         for raw in raw_items or []:
             if not isinstance(raw, dict):
+                skipped += 1
                 continue
             kind = str(raw.get("kind", ""))
-            if kind == CROP_KIND:
-                self.crop = _parse_crop(raw.get("points"))
-            elif kind in POINT_KINDS:
-                pts = raw.get("points")
-                if isinstance(pts, list) and pts and (kind not in SHAPE_KINDS or len(pts) >= 2):
-                    self.items.append(AnnotationItem.from_dict(raw))
-            elif str(raw.get("text", "")).strip():
-                self.items.append(AnnotationItem.from_dict(raw))
+            try:
+                if kind == CROP_KIND:
+                    self.crop = _parse_crop(raw.get("points"))
+                    skipped += self.crop is None
+                    continue
+                if kind in POINT_KINDS:
+                    pts = raw.get("points")
+                    if not (isinstance(pts, list) and len(pts) >= (2 if kind in SHAPE_KINDS else 1)):
+                        skipped += 1
+                        continue
+                elif not str(raw.get("text", "")).strip():
+                    continue  # 較新版本的圖層種類，看不懂就略過
+                item = AnnotationItem.from_dict(raw)
+            except (TypeError, ValueError, OverflowError):
+                skipped += 1
+                continue
+            if size is not None:
+                item.limit_to(*size)
+            self.items.append(item)
+        return skipped
 
     def ordered_indices_for_render(self) -> list[int]:
         """馬賽克最底層、螢光筆與醒目提示方框其次（不遮蓋紅筆與序號章文字），其餘依繪製先後疊加。"""
@@ -830,6 +869,6 @@ def _parse_crop(raw) -> tuple[int, int, int, int] | None:
         (ax, ay), (bx, by) = raw[0][:2], raw[-1][:2]
         x0, x1 = sorted((int(round(float(ax))), int(round(float(bx)))))
         y0, y1 = sorted((int(round(float(ay))), int(round(float(by)))))
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, KeyError, OverflowError):
         return None
     return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
