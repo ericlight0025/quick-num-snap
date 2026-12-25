@@ -359,7 +359,7 @@ class TestAnnotationTools(unittest.TestCase):
 
     def test_overlay_editor_keeps_only_basic_tool_keys(self) -> None:
         basic = new_editor()
-        for key in ("u", "o", "a", "t", "x", "c", "n", "e"):
+        for key in EXTRA_TOOL_KEYS:
             self.assertEqual(basic.handle_key(key, key, 0, (0, 0), (0, 0), (0, 0)), "")
         self.assertEqual(basic.tool, "badge")
         full = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
@@ -368,8 +368,9 @@ class TestAnnotationTools(unittest.TestCase):
             self.assertEqual(full.tool, tool)
         # 既有快捷鍵沒有被新工具搶走
         self.assertFalse(set(EXTRA_TOOL_KEYS) & set("bvprhm"))
+        full.set_tool("snip")
         full.handle_key("c", "c", CTRL, (0, 0), (0, 0), (0, 0))
-        self.assertEqual(full.tool, "eraser")
+        self.assertEqual(full.tool, "snip")
 
     def test_shapes_create_move_hit_resize_and_undo(self) -> None:
         ed = new_editor()
@@ -410,7 +411,7 @@ class TestAnnotationTools(unittest.TestCase):
         self.drag(ed, (100, 100), (200, 108), shift=True)
         self.assertAlmostEqual(ed.session.items[1].points[1][1], 100.0, places=1)
         count, rev = len(ed.session.items), ed.revision
-        for tool in ("rect", "ellipse", "arrow", "mosaic"):
+        for tool in ("rect", "ellipse", "arrow", "mosaic", "solid", "hlrect", "line"):
             ed.set_tool(tool)
             self.drag(ed, (300, 100), (302, 101))
         self.assertEqual((len(ed.session.items), ed.revision), (count, rev))
@@ -429,6 +430,63 @@ class TestAnnotationTools(unittest.TestCase):
         ed.set_tool("rect")
         self.drag(ed, (500, 200), (900, 900))
         self.assertEqual(ed.session.items[-1].points[1], (600.0, 300.0))
+
+    def test_solid_covers_and_highlight_box_shows_content(self) -> None:
+        base = Image.new("RGB", (200, 100), "white")
+        base.paste((0, 0, 0), (40, 30, 50, 40))
+        ed = new_editor(200, 100)
+        ed.set_tool("hlrect")
+        self.drag(ed, (20.4, 10.4), (80.4, 60.4))
+        out = ed.session.render_onto_image(base)
+        r, g, b = out.getpixel((60, 50))
+        self.assertTrue(r > 240 and g > 235 and b < 200, (r, g, b))  # 白底變黃
+        self.assertLess(max(out.getpixel((45, 35))), 120)  # 底下的黑字仍是深色
+        self.assertEqual([out.getpixel(p) == (255, 255, 255) for p in ((19, 30), (20, 30), (79, 30), (80, 30))],
+                         [True, False, False, True])
+
+        ed.set_tool("solid")
+        self.drag(ed, (30, 20), (60, 45))
+        out = ed.session.render_onto_image(base)
+        inside = {out.getpixel((x, y)) for x in range(30, 60) for y in range(20, 45)}
+        self.assertEqual(inside, {(0, 0, 0)})  # 整塊蓋滿，邊緣也不透出原內容
+        self.assertNotEqual(out.getpixel((29, 30)), (0, 0, 0))
+        # 醒目提示方框和螢光筆一樣墊在下面，不會蓋住先畫的序號
+        ed.session.items.reverse()
+        self.assertEqual(ed.session.ordered_indices_for_render(), [1, 0])
+
+    def test_filled_boxes_hit_resize_and_undo(self) -> None:
+        for tool in ("solid", "hlrect"):
+            ed = new_editor()
+            s = ed.session
+            ed.set_tool(tool)
+            self.drag(ed, (100, 50), (200, 150))
+            self.assertEqual(s.hit_test(150, 100), 0)  # 填滿的方框點內部就能選取
+            before, scale = s.to_list(), s.current_scale
+            ed.resize(0, 1)
+            self.assertEqual(s.items[0].points, [(98.0, 48.0), (202.0, 152.0)])
+            self.assertEqual(s.current_scale, scale)
+            ed.resize(0, -1)
+            self.assertEqual(s.to_list(), before)
+            for _ in range(60):
+                ed.resize(0, -1)
+            (ax, _ay), (bx, _by) = s.items[0].points
+            self.assertGreaterEqual(bx - ax, 4)
+            ed.undo()
+            self.assertGreater(s.items[0].points[1][0] - s.items[0].points[0][0], bx - ax)
+
+    def test_line_has_no_arrow_head_and_locks_angle(self) -> None:
+        base = Image.new("RGB", (600, 300), "white")
+        ed = new_editor()
+        ed.set_tool("line")
+        self.drag(ed, (100, 100), (200, 108), shift=True)
+        self.assertAlmostEqual(ed.session.items[0].points[1][1], 100.0, places=1)
+        out = ed.session.render_onto_image(base)
+        self.assertNotEqual(out.getpixel((150, 100)), (255, 255, 255))
+        self.assertEqual(out.getpixel((190, 106)), (255, 255, 255))  # 箭頭才會在末端加寬
+        self.assertEqual(ed.session.hit_test(150, 102), 0)
+        self.assertIsNone(ed.session.hit_test(150, 130))
+        self.drag(ed, (300, 200), (400, 200))  # 水平線高度為 0 也能畫
+        self.assertEqual(len(ed.session.items), 2)
 
     def test_text_box_add_edit_delete(self) -> None:
         ed = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
@@ -578,7 +636,8 @@ class TestAnnotationTools(unittest.TestCase):
             ed = new_editor()
             for tool, a, b in (("rect", (10, 10), (90, 60)), ("ellipse", (100, 10), (190, 60)),
                                ("arrow", (200, 10), (290, 60)), ("mosaic", (300, 10), (390, 60)),
-                               ("crop", (5, 5), (500, 280))):
+                               ("solid", (400, 10), (490, 60)), ("hlrect", (10, 200), (90, 250)),
+                               ("line", (100, 200), (190, 250)), ("crop", (5, 5), (500, 280))):
                 ed.set_tool(tool)
                 self.drag(ed, a, b)
             ed.add_text("說明文字", 50, 150)
@@ -590,7 +649,7 @@ class TestAnnotationTools(unittest.TestCase):
             self.assertEqual(Image.open(saved.png_path).size, (495, 275))
             raw = json.loads(layers_json_path_for(Path(tmp), "tools").read_text(encoding="utf-8"))
             self.assertEqual([i["kind"] for i in raw["items"]],
-                             ["rect", "ellipse", "arrow", "mosaic", "text", "badge", "crop"])
+                             ["rect", "ellipse", "arrow", "mosaic", "solid", "hlrect", "line", "text", "badge", "crop"])
             img, session = load_capture_layers(saved)
             self.assertEqual(img.size, (600, 300))  # 原圖完整保留，裁切可以再改
             self.assertEqual(session.to_list(), ed.session.to_list())
