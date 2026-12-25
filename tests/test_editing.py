@@ -515,6 +515,32 @@ class TestAnnotationTools(unittest.TestCase):
         self.drag(ed, (0, 0), (900, 900))
         self.assertEqual(ed.session.crop, (0, 0, 600, 300))
 
+    def test_vivid_text_style(self) -> None:
+        ed = new_editor()
+        ed.add_text("重點", 100, 80)
+        self.assertNotIn("style", ed.session.to_list()[0])  # 簡單樣式的存檔格式與舊版相同
+        self.assertTrue(ed.set_text(0, "重點", "vivid"))  # 只換樣式也算一次修改，可以復原
+        self.assertFalse(ed.set_text(0, "重點", "vivid"))
+        ed.undo()
+        self.assertIsNone(ed.session.items[0].style)
+
+        ed.add_text("Aa", 300, 150, style="vivid")
+        saved = ed.session.to_list()
+        again = AnnotationSession()
+        again.load_list(saved + [{"kind": "text", "text": "x", "style": "未知"}, {"kind": "number", "text": "1", "style": "vivid"}])
+        self.assertEqual([i.style for i in again.items], [None, "vivid", None, None])
+        self.assertEqual(again.to_list()[:2], saved)
+        self.assertEqual(again.hit_test(300, 150), 1)
+
+        # 深淺背景都看得到亮橘字與白邊，而且沒有底框（圖層角落仍是背景）
+        x0, y0, x1, y1 = (int(v) for v in again.get_item_bounds(1))
+        for bg in ("black", "white"):
+            out = again.render_onto_image(Image.new("RGB", (600, 300), bg))
+            colors = {c for _n, c in out.crop((x0, y0, x1, y1)).getcolors(100000)}
+            self.assertIn((255, 82, 16), colors)
+            self.assertIn((255, 255, 255), colors)
+            self.assertEqual(out.getpixel((x0, y0)), out.getpixel((599, 299)))
+
     def test_new_layers_round_trip_and_old_versions_skip_them(self) -> None:
         base = Image.new("RGB", (600, 300), "white")
         with tempfile.TemporaryDirectory() as tmp:

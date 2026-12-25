@@ -19,6 +19,10 @@ KNOWN_KINDS = ("badge", "number", "text") + POINT_KINDS
 CROP_KIND = "crop"
 SHAPE_DEFAULT_HEX = "#EF4444"
 
+# 文字方塊樣式：None 是「簡單」（白底紅框標籤），vivid 是「鮮豔」（粗體亮橘字加白邊，沒有底框）。
+TextStyle = Literal["vivid"]
+VIVID_TEXT_HEX = "#FF5210"
+
 PEN_DEFAULT_HEX = "#EF4444"
 HIGHLIGHTER_DEFAULT_HEX = "#FFEB3B"
 
@@ -126,6 +130,7 @@ class AnnotationItem:
     badge_num: int | None = None
     points: list[tuple[float, float]] | None = None  # 僅 pen / highlighter 使用（圖片座標）
     color: str | None = None
+    style: TextStyle | None = None  # 僅 text 使用
 
     def is_stroke(self) -> bool:
         return self.kind in ("pen", "highlighter")
@@ -165,6 +170,8 @@ class AnnotationItem:
             d["points"] = [[round(float(px), 1), round(float(py), 1)] for px, py in self.points]
         if self.color:
             d["color"] = self.color
+        if self.style:
+            d["style"] = self.style
         return d
 
     @classmethod
@@ -191,6 +198,7 @@ class AnnotationItem:
             badge_num=int(b_num) if b_num is not None else None,
             points=pts,
             color=str(raw["color"]) if raw.get("color") else None,
+            style="vivid" if kind_val == "text" and raw.get("style") == "vivid" else None,
         )
         if item.has_points() and item.points:
             item.recompute_center_from_points()
@@ -450,6 +458,27 @@ def _render_mosaic_sprite(item: AnnotationItem, base: Image.Image | None) -> Ima
     return out
 
 
+@lru_cache(maxsize=256)
+def render_vivid_text_sprite(text: str, scale_q: float = 1.0, hex_color: str = VIVID_TEXT_HEX) -> Image.Image:
+    """4 倍超取樣渲染鮮豔文字：粗體亮色字加白邊與淡陰影，深淺背景皆清晰。"""
+    ss = 4
+    font = _load_bold_font(max(16, int(round(28 * scale_q))) * ss)
+    edge = max(ss * 2, int(round(2.5 * scale_q * ss)))
+    shadow = max(ss, int(round(1.5 * scale_q * ss)))
+    left, top, right, bottom = ImageDraw.Draw(Image.new("L", (1, 1))).textbbox((0, 0), text, font=font, stroke_width=edge)
+    # 四周留白相同，文字才會置中在圖層座標；尺寸取 ss 的倍數，縮小後不變形。
+    pad = shadow + ss
+    w = math.ceil((right - left + pad * 2) / ss)
+    h = math.ceil((bottom - top + pad * 2) / ss)
+    canvas = Image.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    at = (pad - left, pad - top)
+    draw.text((at[0], at[1] + shadow), text, font=font, fill=(0, 0, 0, 90), stroke_width=edge, stroke_fill=(0, 0, 0, 90))
+    draw.text(at, text, font=font, fill=(255, 255, 255, 255), stroke_width=edge, stroke_fill=(255, 255, 255, 255))
+    draw.text(at, text, font=font, fill=(*_parse_hex_color(hex_color), 255))
+    return canvas.resize((w, h), Image.Resampling.LANCZOS)
+
+
 def get_item_sprite(
     item: AnnotationItem,
     hex_color: str = "#E53935",
@@ -470,6 +499,8 @@ def get_item_sprite(
         rel_pts = tuple((round(px - item.x, 1), round(py - item.y, 1)) for px, py in pts)
         default_c = HIGHLIGHTER_DEFAULT_HEX if item.kind == "highlighter" else (item.color or PEN_DEFAULT_HEX)
         return _render_stroke_sprite_cached(item.kind, rel_pts, scale_q, item.color or default_c)
+    if item.kind == "text" and item.style == "vivid":
+        return render_vivid_text_sprite(item.text, scale_q, item.color or VIVID_TEXT_HEX)
     return render_number_label_sprite(
         item.text,
         scale_q=scale_q,
@@ -581,12 +612,13 @@ class AnnotationSession:
         self.items.append(item)
         return item
 
-    def add_text(self, text: str, x: float, y: float, scale: float | None = None) -> AnnotationItem | None:
+    def add_text(self, text: str, x: float, y: float, scale: float | None = None,
+                 style: TextStyle | None = None) -> AnnotationItem | None:
         cleaned = " ".join(str(text).split())
         if not cleaned:
             return None
         item = AnnotationItem(kind="text", text=cleaned, x=x, y=y,
-                              scale=scale if scale is not None else self.current_scale)
+                              scale=scale if scale is not None else self.current_scale, style=style)
         self.items.append(item)
         return item
 
