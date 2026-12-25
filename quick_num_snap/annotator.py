@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+import re
 from typing import Literal
 
 from PIL import Image, ImageDraw, ImageFont
@@ -21,6 +22,7 @@ SHAPE_DEFAULT_HEX = "#EF4444"
 
 PEN_DEFAULT_HEX = "#EF4444"
 HIGHLIGHTER_DEFAULT_HEX = "#FFEB3B"
+DEFAULT_STROKE_COLORS = {"pen": PEN_DEFAULT_HEX, "highlighter": HIGHLIGHTER_DEFAULT_HEX}
 
 _FONT_CANDIDATES = [
     r"C:\Windows\Fonts\msjhbd.ttc",   # 微軟正黑體 粗體
@@ -48,6 +50,12 @@ def _parse_hex_color(hex_str: str, fallback: tuple[int, int, int] = (229, 57, 53
         except ValueError:
             pass
     return fallback
+
+
+def normalize_hex_color(value: object) -> str | None:
+    """統一成大寫 #RRGGBB；不是有效顏色時回傳 None。"""
+    s = str(value or "").strip().lstrip("#")
+    return f"#{s.upper()}" if re.fullmatch(r"[0-9A-Fa-f]{6}", s) else None
 
 
 def simplify_stroke_points(

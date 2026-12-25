@@ -7,6 +7,8 @@
   "open_editor_after_capture": true,
   "default_scale": 1.0,
   "badge_color": "#E53935",
+  "pen_color": "#EF4444",
+  "highlighter_color": "#FFEB3B",
   "ocr_enabled": true,
   "ocr_upscale_min_height": 720,
   "ocr_timeout_sec": 6.0,

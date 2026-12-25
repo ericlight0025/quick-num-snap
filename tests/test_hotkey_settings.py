@@ -73,6 +73,21 @@ class TestSaveConfig(unittest.TestCase):
             save_config(AppConfig(screen_hotkey="F8"), path)
             self.assertEqual(load_config(path).screen_hotkey, "F8")
 
+    def test_saving_colors_leaves_other_settings_alone(self) -> None:
+        fields = ("pen_color", "highlighter_color")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({"window_hotkey": "F1"}), encoding="utf-8")
+            save_config(AppConfig(pen_color="#3B82F6", window_hotkey="F9"), path, only=fields)
+            self.assertEqual(load_config(path).window_hotkey, "F1")
+            self.assertEqual(load_config(path).stroke_colors(), {"pen": "#3B82F6", "highlighter": "#FFEB3B"})
+            path.write_text("{ broken", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                save_config(AppConfig(), path, only=fields)
+            self.assertEqual(path.read_text(encoding="utf-8"), "{ broken")  # 手動編輯到一半的設定不會被蓋掉
+        self.assertEqual(AppConfig(pen_color="blue", highlighter_color=None).stroke_colors(),
+                         {"pen": "#EF4444", "highlighter": "#FFEB3B"})
+
 
 class TestHotkeyDialog(UiTestCase):
     def open(self, cfg: AppConfig | None = None, failed: list[str] | None = None) -> HotkeySettingsDialog:

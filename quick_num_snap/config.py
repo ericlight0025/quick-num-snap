@@ -6,6 +6,7 @@ from dataclasses import dataclass, asdict
 from pathlib import Path
 
 from .app_paths import PACKAGE_ROOT
+from .annotator import DEFAULT_STROKE_COLORS, HIGHLIGHTER_DEFAULT_HEX, PEN_DEFAULT_HEX, normalize_hex_color
 from .logging_utils import get_logger
 
 
@@ -23,6 +24,9 @@ class AppConfig:
     open_editor_after_capture: bool = True
     default_scale: float = 1.0
     badge_color: str = "#E53935"
+    # 編輯視窗上次選的畫筆顏色；擷圖畫面固定使用預設的紅與黃。
+    pen_color: str = PEN_DEFAULT_HEX
+    highlighter_color: str = HIGHLIGHTER_DEFAULT_HEX
     ocr_enabled: bool = True
     ocr_upscale_min_height: int = 720
     ocr_timeout_sec: float = 6.0
@@ -41,6 +45,11 @@ class AppConfig:
             "capture_repeat": self.repeat_region_hotkey,
             "capture_delay": self.delay_hotkey,
         }
+
+    def stroke_colors(self) -> dict[str, str]:
+        """畫筆顏色；設定檔填了無效的值時改用預設色。"""
+        return {kind: normalize_hex_color(getattr(self, f"{kind}_color")) or default
+                for kind, default in DEFAULT_STROKE_COLORS.items()}
 
     def delay_seconds(self) -> int:
         try:
@@ -77,8 +86,11 @@ def load_config(config_path: Path | None = None) -> AppConfig:
 HOTKEY_FIELDS = ("backup_hotkey", "window_hotkey", "screen_hotkey", "repeat_region_hotkey", "delay_hotkey")
 
 
-def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
-    """寫回 config.json：只更新程式認得的欄位，使用者自己加的其他欄位原樣保留；先寫暫存檔再取代，失敗時原檔仍在。"""
+def save_config(config: AppConfig, config_path: Path | None = None, *, only: tuple[str, ...] | None = None) -> Path:
+    """寫回 config.json：只更新程式認得的欄位，使用者自己加的其他欄位原樣保留；先寫暫存檔再取代，失敗時原檔仍在。
+
+    only：只寫入這些欄位，不動檔案裡的其他設定；原檔無法讀取時拋出例外，不覆寫。
+    """
     target = config_path or DEFAULT_CONFIG_PATH
     data: dict = {}
     if target.exists():
@@ -87,8 +99,10 @@ def save_config(config: AppConfig, config_path: Path | None = None) -> Path:
             if isinstance(loaded, dict):
                 data = loaded
         except (OSError, ValueError) as exc:
+            if only is not None:
+                raise
             logger.warning("原本的設定檔 %s 無法讀取，將以目前設定覆寫：%s", target, exc)
-    data.update(config.to_dict())
+    data.update({k: v for k, v in config.to_dict().items() if only is None or k in only})
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False, suffix=".tmp") as f:
         tmp = Path(f.name)
