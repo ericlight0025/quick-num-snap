@@ -105,6 +105,11 @@ def _atomic_text(path: Path, value: str) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def open_png(path: Path) -> Image.Image:
+    """只接受真正的 PNG。副檔名是 .png 的其他格式不交給 Pillow 的其他解析器處理。"""
+    return Image.open(path, formats=("PNG",))
+
+
 def _png_bytes(image: Image.Image) -> bytes:
     buffer = BytesIO()
     image.save(buffer, format="PNG")
@@ -409,17 +414,18 @@ def load_capture_layers(cap: SavedCapture, default_badge_color: str = "#E53935")
 
     # 圖片被外部換掉時，不可把前一張擷圖的隱藏底圖還原到新圖上。
     if _owner(cap.png_path).exists() and not _owned(cap.png_path):
-        with Image.open(cap.png_path) as im:
+        with open_png(cap.png_path) as im:
             return im.convert("RGB"), AnnotationSession(badge_color=default_badge_color)
     if raw_path.exists():
-        with Image.open(raw_path) as im:
+        with open_png(raw_path) as im:
             base_img = im.convert("RGB")
     else:
-        with Image.open(cap.png_path) as im:
+        with open_png(cap.png_path) as im:
             base_img = im.convert("RGB")
 
     badge_color = default_badge_color
     items_data: list[dict] = []
+    unreadable = 0
     if json_path.exists():
         try:
             parsed = json.loads(json_path.read_text(encoding="utf-8"))
@@ -431,9 +437,12 @@ def load_capture_layers(cap: SavedCapture, default_badge_color: str = "#E53935")
         except Exception as exc:
             logger.warning("讀取圖層檔 %s 失敗：%s", json_path, exc)
             items_data = []
+            unreadable = 1
 
     session = AnnotationSession(default_scale=1.0, badge_color=badge_color)
-    session.load_list(items_data)
+    session.skipped_layers = unreadable + session.load_list(items_data, base_img.size)
+    if session.skipped_layers:
+        logger.warning("圖層檔 %s 內容損壞，略過 %d 個圖層", json_path, session.skipped_layers)
     return base_img, session
 
 
@@ -442,8 +451,11 @@ def save_updated_capture_layers(
     cap: SavedCapture,
     base_image: Image.Image,
     session: AnnotationSession,
+    rendered: Image.Image | None = None,
 ) -> Image.Image:
-    """在編輯視窗移動/增刪圖層後重新合成 .png；若標號已全部清空則回收多餘的底圖複本。"""
+    """在編輯視窗移動/增刪圖層後重新合成 .png；若標號已全部清空則回收多餘的底圖複本。
+
+    rendered：呼叫端已合成好的圖片，不必再合成一次。"""
     temp_dir = cap.png_path.parent
     raw_path = raw_image_path_for(temp_dir, cap.stem)
     json_path = layers_json_path_for(temp_dir, cap.stem)
@@ -456,7 +468,7 @@ def save_updated_capture_layers(
     items_list = session.to_list()
     # 主圖排第一個：它最可能被看圖軟體鎖住，這時其他檔案都還沒動。
     if items_list:
-        final_img = session.render_onto_image(base_image)
+        final_img = rendered if rendered is not None else session.render_onto_image(base_image)
         files = [(cap.png_path, _png_bytes(final_img))]
         if not raw_path.exists():
             files.append((raw_path, _png_bytes(base_image.convert("RGB"))))

@@ -9,12 +9,14 @@ from typing import Callable
 from PIL import Image, ImageEnhance, ImageTk
 
 from . import studio as ui
-from .annotator import AnnotationSession, ToolMode, stroke_width_for
+from .annotator import AnnotationSession, stroke_width_for
 from .config import AppConfig
 from .editing import STROKE_TOOLS, AnnotationEditor, key_modifiers
+from .input_dialog import ask_text
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
 from .storage import PendingText, SavedCapture, finish_pending_text, pending_text, save_capture_pair, update_capture_text
+from .tool_defs import ToolMode
 from .win32_bridge import (
     copy_image_to_clipboard,
     copy_text_to_clipboard,
@@ -92,6 +94,22 @@ class OcrSaveCoordinator:
         return finish_pending_text(ticket, self.ocr_text) if ticket else None
 
 
+def _uncovered(
+    area: tuple[int, int, int, int] | None, cover: tuple[int, int, int, int] | None,
+) -> list[tuple[int, int, int, int]]:
+    """area 中沒有被 cover 蓋到的部分，切成最多四個互不重疊的長方形。"""
+    if area is None:
+        return []
+    x1, y1, x2, y2 = area
+    if cover is None:
+        return [area]
+    cx1, cy1, cx2, cy2 = max(x1, cover[0]), max(y1, cover[1]), min(x2, cover[2]), min(y2, cover[3])
+    if cx1 >= cx2 or cy1 >= cy2:
+        return [area]
+    parts = [(x1, y1, x2, cy1), (x1, cy2, x2, y2), (x1, cy1, cx1, cy2), (cx2, cy1, x2, cy2)]
+    return [p for p in parts if p[2] > p[0] and p[3] > p[1]]
+
+
 class CaptureOverlay:
     """全螢幕凍結擷圖層：框選 → 可直接標數字/移動圖層 + 下方即時 OCR → Enter 暫存並自動回到主編輯視窗。"""
 
@@ -146,7 +164,7 @@ class CaptureOverlay:
         self._ocr_displayed = ""
 
         self._dim_tk: ImageTk.PhotoImage | None = None
-        self._live_crop_tk: ImageTk.PhotoImage | None = None
+        self._bright_area: tuple[int, int, int, int] | None = None  # 底圖上目前以原亮度顯示的範圍
         self._annot_sprite_tks: list[ImageTk.PhotoImage] = []
         self._sprite_cache = ui.SpriteCache()
 
@@ -283,6 +301,7 @@ class CaptureOverlay:
             y1, y2 = sorted((max(0, sy), min(self.vh, event.y)))
             if (x2 - x1) < 10 or (y2 - y1) < 10:
                 self.canvas.delete("selection_box")
+                self._show_bright_area(None)
                 return
             self._enter_annotation_phase(x1, y1, x2, y2)
             return
@@ -291,12 +310,18 @@ class CaptureOverlay:
             self.edit.release()
             self._refresh_annotations()
 
+    def _show_bright_area(self, area: tuple[int, int, int, int] | None) -> None:
+        """讓底圖只有 area 是原本亮度。只改寫和上次不同的長條，框選大範圍時不必每一步重做整張圖。"""
+        old, self._bright_area = self._bright_area, area
+        for source, strips in ((self.dim_img, _uncovered(old, area)), (self.full_img, _uncovered(area, old))):
+            for strip in strips:
+                photo = ImageTk.PhotoImage(source.crop(strip))
+                self.canvas.tk.call(str(self._dim_tk), "copy", str(photo), "-to", strip[0], strip[1],
+                                    "-compositingrule", "set")
+
     def _draw_live_selection(self, x1: int, y1: int, x2: int, y2: int) -> None:
         self.canvas.delete("selection_box")
-        if (x2 - x1) >= 2 and (y2 - y1) >= 2:
-            sub = self.full_img.crop((x1, y1, x2, y2))
-            self._live_crop_tk = ImageTk.PhotoImage(sub)
-            self.canvas.create_image(x1, y1, image=self._live_crop_tk, anchor="nw", tags="selection_box")
+        self._show_bright_area((x1, y1, x2, y2) if (x2 - x1) >= 2 and (y2 - y1) >= 2 else None)
 
         self.canvas.create_rectangle(
             x1,
@@ -663,73 +688,23 @@ class CaptureOverlay:
         if self.edit.typing is not None:
             self.edit.commit_typing()
             self._refresh_annotations()
-        s = self.ui_scale
-        border_px = max(1, int(round(s)))
 
-        dlg = tk.Toplevel(self.top)
-        dlg.overrideredirect(True)
-        dlg.attributes("-topmost", True)
-        dlg.configure(bg=ui.LINE)
+        def done(text: str | None) -> None:
+            if text is not None:
+                from .storage import sanitize_capture_stem
 
-        dw, dh = int(440 * s), int(120 * s)
-        left, top, right, bottom = monitor_bounds(
-            self.vx + self._mouse_pos[0], self.vy + self._mouse_pos[1],
-            (self.vx, self.vy, self.vx + self.vw, self.vy + self.vh),
-        )
-        dx = left + (right - left - dw) // 2
-        dy = top + (bottom - top - dh) // 3
-        dlg.geometry(f"{dw}x{dh}+{dx}+{dy}")
-
-        wrap = tk.Frame(dlg, bg=ui.PANEL, padx=int(18 * s), pady=int(14 * s))
-        wrap.pack(fill="both", expand=True, padx=border_px, pady=border_px)
-
-        tk.Label(
-            wrap,
-            text="圖片檔名（Enter 確定 · Esc 取消 · 留空用預設）",
-            bg=ui.PANEL,
-            fg=ui.TEXT,
-            font=("Microsoft JhengHei UI", 9, "bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(0, int(8 * s)))
-
-        name_var = tk.StringVar(value=self._custom_name)
-        entry = tk.Entry(
-            wrap,
-            textvariable=name_var,
-            bg=ui.SURFACE,
-            fg=ui.TEXT,
-            insertbackground=ui.ACCENT,
-            relief="flat",
-            highlightbackground=ui.LINE,
-            highlightcolor=ui.ACCENT,
-            highlightthickness=border_px,
-            font=("Microsoft JhengHei UI", 10),
-        )
-        entry.pack(fill="x", ipady=int(4 * s))
-
-        def _close(apply: bool) -> None:
-            if apply:
-                raw = name_var.get().strip()
-                if raw:
-                    try:
-                        from .storage import sanitize_capture_stem
-
-                        self._custom_name = sanitize_capture_stem(raw)
-                    except ValueError:
-                        self._custom_name = ""
-                else:
+                try:
+                    self._custom_name = sanitize_capture_stem(text.strip()) if text.strip() else ""
+                except ValueError:
                     self._custom_name = ""
-            dlg.destroy()
             self._update_hint_bar()
             self.top.focus_force()
             self.canvas.focus_set()
 
-        entry.bind("<Return>", lambda _e: (_close(True), "break")[1])
-        entry.bind("<KP_Enter>", lambda _e: (_close(True), "break")[1])
-        entry.bind("<Escape>", lambda _e: (_close(False), "break")[1])
-        dlg.focus_force()
-        entry.focus_set()
-        entry.selection_range(0, "end")
+        ask_text(self.top, self.ui_scale, "圖片檔名（Enter 確定 · Esc 取消 · 留空用預設）", self._custom_name, done,
+                 height=120, bounds=monitor_bounds(
+                     self.vx + self._mouse_pos[0], self.vy + self._mouse_pos[1],
+                     (self.vx, self.vy, self.vx + self.vw, self.vy + self.vh)))
 
     def _refresh_annotations(self) -> None:
         """圖層、筆畫預覽與提示列一起更新。"""

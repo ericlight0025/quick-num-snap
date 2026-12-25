@@ -16,9 +16,9 @@ from quick_num_snap.hotkey_settings import HotkeySettingsDialog, hotkey_from_eve
 from quick_num_snap.win32_bridge import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, parse_hotkey_spec
 
 try:
-    from tests.test_full_features import UiTestCase
+    from tests.ui_support import UiTestCase
 except ImportError:  # 直接執行 python tests/test_hotkey_settings.py
-    from test_full_features import UiTestCase
+    from ui_support import UiTestCase
 
 SHIFT, CTRL, ALT = 0x0001, 0x0004, 0x20000
 
@@ -72,6 +72,19 @@ class TestSaveConfig(unittest.TestCase):
             path.write_text("{ broken", encoding="utf-8")
             save_config(AppConfig(screen_hotkey="F8"), path)
             self.assertEqual(load_config(path).screen_hotkey, "F8")
+
+    def test_wrong_types_fall_back_per_field(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            path = Path(d) / "config.json"
+            path.write_text(json.dumps({
+                "max_temp_items": None, "default_scale": "big", "temp_dir": 5, "backup_hotkey": 5,
+                "ocr_enabled": "no", "ocr_timeout_sec": float("nan"), "ocr_upscale_min_height": True,
+                "badge_color": [], "window_hotkey": "F1",
+            }), encoding="utf-8")
+            self.assertEqual(load_config(path), AppConfig(window_hotkey="F1"))
+            path.write_text(json.dumps({"max_temp_items": "500", "default_scale": 2}), encoding="utf-8")
+            cfg = load_config(path)
+            self.assertEqual((cfg.max_temp_items, cfg.default_scale), (500, 2.0))  # 不可退回 100 而多清掉舊擷圖
 
     def test_saving_colors_leaves_other_settings_alone(self) -> None:
         fields = ("pen_color", "highlighter_color")

@@ -2,98 +2,27 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import gc
 import sys
-import tempfile
+import threading
 import tkinter as tk
 import unittest
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageTk
 
 from quick_num_snap import studio as ui
-from quick_num_snap.capture_overlay import CaptureOverlay
-from quick_num_snap.config import AppConfig
+from quick_num_snap.background_job import LatestJob
+from quick_num_snap.capture_overlay import CaptureOverlay, _uncovered
 from quick_num_snap.history_window import HistoryWindow
 from quick_num_snap.ocr_engine import OcrOutcome, WindowsOcrWorker
 from quick_num_snap.storage import list_recent_captures, load_capture_layers, save_capture_pair
+from quick_num_snap.tool_defs import EXTRA_TOOLS
 
-SHIFT, CTRL, BUTTON1, BUTTON2 = 0x0001, 0x0004, 0x0100, 0x0200
-
-
-class UiTestCase(unittest.TestCase):
-    """共用：暫存資料夾、Tk root、攔截剪貼簿，並把 Tk callback 內的例外視為測試失敗。"""
-
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
-        self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
-        self.cfg = AppConfig(temp_dir=str(self.dir), ocr_enabled=False)
-        self.images: list[Image.Image] = []
-        self.texts: list[str] = []
-        for mod in ("capture_overlay", "history_window"):
-            for name, sink in (("copy_image_to_clipboard", self.images), ("copy_text_to_clipboard", self.texts)):
-                p = patch(f"quick_num_snap.{mod}.{name}", side_effect=lambda v, s=sink: (s.append(v), True)[1])
-                p.start()
-                self.addCleanup(p.stop)
-        self.root = tk.Tk()
-        self.root.withdraw()
-        self.errors: list[BaseException] = []
-        self.root.report_callback_exception = lambda _t, exc, _tb: self.errors.append(exc)
-        self.addCleanup(lambda: self.assertEqual(self.errors, []))
-        self.addCleanup(self._destroy_root)
-
-    def assert_buttons_fit(self, parent: tk.Widget, expected: list[str]) -> None:
-        # 檢查實際配置大小，不能只驗證按鈕物件存在或可 invoke。
-        pending = [parent]
-        found = set()
-        while pending:
-            w = pending.pop()
-            pending.extend(w.winfo_children())
-            if isinstance(w, tk.Button):
-                for label in expected:
-                    if label in w.cget("text"):
-                        found.add(label)
-                        self.assertTrue(w.winfo_ismapped(), label)
-                        self.assertGreaterEqual(w.winfo_width(), w.winfo_reqwidth(), label)
-                        self.assertGreaterEqual(w.winfo_height(), w.winfo_reqheight(), label)
-                        self.assertLessEqual(w.winfo_rootx() + w.winfo_width(),
-                                             parent.winfo_rootx() + parent.winfo_width(), label)
-        self.assertEqual(found, set(expected))
-
-    def _destroy_root(self) -> None:
-        try:
-            self.root.destroy()
-        except tk.TclError:
-            pass  # 測試「結束常駐」時程式已自行關閉
-
-    def click(self, w: tk.Misc, x: float, y: float, button: int = 1) -> None:
-        self.drag(w, (x, y), (x, y), button=button)
-
-    def drag(self, w: tk.Misc, a: tuple[float, float], b: tuple[float, float], button: int = 1, state: int = 0) -> None:
-        held = {1: BUTTON1, 2: BUTTON2, 3: 0x0400}[button] | state
-        w.event_generate("<Motion>", x=int(a[0]), y=int(a[1]))
-        w.event_generate(f"<ButtonPress-{button}>", x=int(a[0]), y=int(a[1]), state=state)
-        if a != b:
-            for i in range(1, 9):
-                x, y = a[0] + (b[0] - a[0]) * i / 8, a[1] + (b[1] - a[1]) * i / 8
-                w.event_generate(f"<B{button}-Motion>", x=int(x), y=int(y), state=held)
-        if w.winfo_exists():  # 右鍵取消會立即關閉擷圖畫面
-            w.event_generate(f"<ButtonRelease-{button}>", x=int(b[0]), y=int(b[1]), state=held)
-        self.root.update()
-
-    def key(self, w: tk.Misc, *keys: str, state: int = 0) -> None:
-        w.focus_force()
-        w.update()
-        for k in keys:
-            w.event_generate(f"<KeyPress-{k}>", state=state)
-            if w.winfo_exists():  # Enter／Esc 可能已關閉視窗
-                w.event_generate(f"<KeyRelease-{k}>", state=state)
-        self.root.update()
-
-    def wheel(self, w: tk.Misc, x: float, y: float, up: bool = True, state: int = 0) -> None:
-        w.event_generate("<MouseWheel>", x=int(x), y=int(y), delta=120 if up else -120, state=state)
-        w.update()
+try:
+    from tests.ui_support import BUTTON1, CTRL, SHIFT, UiTestCase
+except ImportError:  # 直接執行 python tests/test_full_features.py
+    from ui_support import BUTTON1, CTRL, SHIFT, UiTestCase
 
 
 class TestOverlayFeatures(UiTestCase):
@@ -130,6 +59,36 @@ class TestOverlayFeatures(UiTestCase):
             self.key(ov.canvas, key)
             self.assertEqual(ov.edit.tool, "badge")
         ov._cancel()
+
+    def test_live_selection_shows_exact_bright_area(self) -> None:
+        """框選時只改寫有變動的部分；不論怎麼拉，範圍內都是原亮度、範圍外都是變暗。"""
+        screen = Image.merge("RGB", [Image.linear_gradient("L").resize((320, 240)).rotate(a) for a in (0, 90, 180)])
+        with patch("quick_num_snap.capture_overlay.grab_virtual_screen", return_value=(screen, (0, 0, 320, 240))):
+            ov = CaptureOverlay(self.root, self.cfg, WindowsOcrWorker())
+
+        def expect(area) -> None:
+            want = ov.dim_img.copy()
+            if area:
+                want.paste(screen.crop(area), area[:2])
+            shown = ImageTk.getimage(ov._dim_tk).convert("RGB")
+            self.assertIsNone(ImageChops.difference(shown, want).getbbox(), area)
+
+        for area in ((50, 50, 60, 60), (50, 50, 300, 200), (50, 50, 120, 230), (20, 10, 50, 50), (200, 100, 310, 220),
+                     (0, 0, 320, 240), (100, 80, 180, 160)):
+            ov._draw_live_selection(*area)
+            expect(area)
+        ov._draw_live_selection(5, 5, 6, 6)
+        expect(None)
+        self.drag(ov.canvas, (100, 100), (104, 104))  # 太小的框選會取消，亮的部分也要還原
+        self.assertEqual(ov.phase, "selecting")
+        expect(None)
+        ov._cancel()
+
+    def test_uncovered_strips(self) -> None:
+        self.assertEqual(_uncovered(None, (0, 0, 9, 9)), [])
+        self.assertEqual(_uncovered((0, 0, 9, 9), None), [(0, 0, 9, 9)])
+        self.assertEqual(_uncovered((0, 0, 9, 9), (0, 0, 9, 9)), [])
+        self.assertEqual(_uncovered((0, 0, 12, 9), (0, 0, 10, 9)), [(10, 0, 12, 9)])
 
     def test_selection_reverse_drag_tiny_and_ctrl_a(self) -> None:
         ov = self.open(select=False)
@@ -289,15 +248,17 @@ class TestOverlayFeatures(UiTestCase):
         self.key(ov.canvas, "Return")
         self.assertEqual(self.results[0].saved.stem, "報價_單")
 
-    @staticmethod
-    def find(w: tk.Misc, cls: type) -> tk.Misc:
-        stack = [w]
-        while stack:
-            cur = stack.pop()
-            if isinstance(cur, cls):
-                return cur
-            stack.extend(cur.winfo_children())
-        raise AssertionError(f"找不到 {cls}")
+    def test_f2_prename_escape_keeps_name_and_overlay(self) -> None:
+        ov = self.open()
+        ov._custom_name = "原本"
+        self.key(ov.canvas, "F2")
+        dlg = [w for w in ov.top.winfo_children() if isinstance(w, tk.Toplevel)][0]
+        entry = self.find(dlg, tk.Entry)
+        entry.delete(0, "end")
+        self.key(entry, "Escape")
+        self.assertFalse(dlg.winfo_exists())
+        self.assertTrue(ov.top.winfo_exists())  # Esc 只關輸入框，不取消擷圖
+        self.assertEqual(ov._custom_name, "原本")
 
     def test_ocr_text_shown_edited_copied_and_saved(self) -> None:
         self.cfg.ocr_enabled = True
@@ -367,6 +328,38 @@ class TestImeOnWindows(UiTestCase):
         for widget, expected in ((ov.canvas, False), (ov._ocr_text_widget, True), (ov.canvas, False)):
             self.assert_ime(widget, expected)
         ov._cancel()
+
+
+class TestEditorSafety(UiTestCase):
+    def open_editor(self) -> HistoryWindow:
+        win = HistoryWindow(self.root, self.cfg)
+        self.root.update()
+        return win
+
+    def test_redacting_reminds_that_text_and_original_remain(self) -> None:
+        save_capture_pair(Image.new("RGB", (400, 300), "white"), "secret", self.dir)
+        win = self.open_editor()
+        for tool, reminded in (("mosaic", True), ("solid", True), ("crop", True), ("rect", False)):
+            win._edit.set_tool(tool)
+            win._edit.press(20, 20)
+            win._edit.drag_to(200, 150)
+            win._edit.release()
+            win._apply()
+            self.assertEqual(".txt" in win._status_var.get(), reminded, tool)
+        win._edit.set_tool("crop")
+        win._edit.press(20, 20)  # 單點一下取消裁切
+        win._edit.release()
+        win._apply()
+        self.assertIsNone(win._session.crop)
+        self.assertNotIn(".txt", win._status_var.get())
+
+    def test_damaged_layers_do_not_block_the_editor(self) -> None:
+        layers = [{"kind": "badge", "text": "1", "x": float("nan"), "y": 1}, {"kind": "solid", "points": [[0, 0], [60000, 60000]]}]
+        save_capture_pair(Image.new("RGB", (400, 300), "white"), "", self.dir, layers=layers)
+        win = self.open_editor()
+        self.assertIsNotNone(win._base_img)
+        self.assertEqual([i.kind for i in win._session.items], ["solid"])
+        self.assertIn("略過 1 個標註", win._status_var.get())
 
 
 class TestEditorFeatures(UiTestCase):
@@ -643,23 +636,23 @@ class TestEditorFeatures(UiTestCase):
     def test_editing_keeps_card_scroll_and_selection(self) -> None:
         hw = self.open(tuple(f"第{i}張" for i in range(30)))
         hw._on_card_click(20)
-        hw._cards_canvas.yview_moveto(0.5)
+        hw._cards.canvas.yview_moveto(0.5)
         self.root.update()
-        cards = [e["card"] for e in hw._card_widgets]
-        view = hw._cards_canvas.yview()
+        cards = [e["card"] for e in hw._cards.entries]
+        view = hw._cards.canvas.yview()
         self.click(self.c, *self.at(100, 100))
         hw.text_box.insert("end", "補充")
         hw._save_edited_text()
         self.root.update()
-        self.assertEqual([e["card"] for e in hw._card_widgets], cards)  # 沒有重建卡片
-        self.assertEqual(hw._cards_canvas.yview(), view)
+        self.assertEqual([e["card"] for e in hw._cards.entries], cards)  # 沒有重建卡片
+        self.assertEqual(hw._cards.canvas.yview(), view)
         self.assertEqual(hw._selected_capture_idx, 20)
-        entry = hw._card_widgets[20]
+        entry = hw._cards.entries[20]
         self.assertEqual(entry["card"].cget("bg"), ui.SELECT)
         self.assertEqual(entry["pill"].cget("text"), " 1 ")
         self.assertIn("補充", entry["sub"].cget("text"))
         self.key(self.c, "z", state=CTRL)
-        self.assertIsNone(hw._card_widgets[20]["pill"])
+        self.assertIsNone(hw._cards.entries[20]["pill"])
 
     def test_late_ocr_for_other_capture_does_not_touch_current_edits(self) -> None:
         hw = self.open(("", ""))
@@ -671,7 +664,7 @@ class TestEditorFeatures(UiTestCase):
         other.txt_path.write_text("晚到的辨識結果", encoding="utf-8")  # OCR 背景執行緒寫入
         hw.notify_ocr_updated(other.txt_path, "晚到的辨識結果")
         self.assertEqual(hw.text_box.get("1.0", "end-1c"), "正在輸入")
-        self.assertIn("晚到的辨識結果", hw._card_widgets[other_idx]["sub"].cget("text"))
+        self.assertIn("晚到的辨識結果", hw._cards.entries[other_idx]["sub"].cget("text"))
         self.assertEqual(self.on_disk(), ["1"])
         hw.flush_pending_edits()
         self.assertEqual(current.txt_path.read_text(encoding="utf-8"), "正在輸入")
@@ -682,7 +675,8 @@ class TestEditorFeatures(UiTestCase):
             self.click(self.c, *self.at(100, 100))
         self.assertIn("未能存檔", hw._status_var.get())
         self.assertIn("磁碟已滿", hw._status_var.get())
-        self.assertEqual((self.on_disk(), self.images), ([], []))  # 存檔失敗時不更新剪貼簿
+        self.assertEqual(self.on_disk(), [])
+        self.assertEqual(len(self.images), 1)  # 剪貼簿不等存檔；存檔失敗時至少還能貼上最新的圖
         with patch("quick_num_snap.history_window.copy_image_to_clipboard", return_value=False):
             self.click(self.c, *self.at(200, 100))
         self.assertIn("剪貼簿忙碌", hw._status_var.get())
@@ -715,7 +709,7 @@ class TestEditorFeatures(UiTestCase):
         self.assertFalse(old.png_path.exists())
         self.assertEqual([c.stem for c in list_recent_captures(self.dir)], ["改名後"])
         self.assertEqual(self.on_disk(), ["1"])
-        self.assertIn("改名後", hw._card_widgets[0]["title"].cget("text"))
+        self.assertIn("改名後", hw._cards.entries[0]["title"].cget("text"))
 
     def test_typing_number_in_editor(self) -> None:
         self.open()
@@ -767,13 +761,19 @@ class TestEditorFeatures(UiTestCase):
             hw._load_capture_into_editor([x.stem for x in hw.captures].index("cap1"))
             self.key(self.c, "F2")
             dlg = [w for w in hw.win.winfo_children() if isinstance(w, tk.Toplevel)][0]
-            entry = TestOverlayFeatures.find(dlg, tk.Entry)
+            entry = self.find(dlg, tk.Entry)
             entry.delete(0, "end")
             entry.insert(0, name)
             self.key(entry, "Return")
             self.assertEqual(bool(dlg.winfo_exists()), not ok)
-            if not ok:
-                dlg.destroy()
+            if not ok:  # 檔名重複：留在視窗上顯示原因，按鈕不會被訊息擠掉
+                dlg.update()
+                self.assert_buttons_fit(dlg, ["確定", "取消"])
+                row = dlg.winfo_children()[0].winfo_children()[-1]
+                self.assertTrue([w for w in row.winfo_children() if type(w) is tk.Label and w.cget("text")])
+                self.key(entry, "Escape")
+                self.assertFalse(dlg.winfo_exists())
+                self.assertEqual(self.root.focus_get(), self.c)
         self.assertEqual({x.stem for x in list_recent_captures(self.dir)}, {"cap0", "新檔名"})
 
     def test_copy_and_save_text_buttons(self) -> None:
@@ -874,7 +874,7 @@ class TestEditorFeatures(UiTestCase):
         hw._on_card_click(1)
         hw._prompt_rename()
         dlg = next(w for w in hw.win.winfo_children() if isinstance(w, tk.Toplevel))
-        entry = TestOverlayFeatures.find(dlg, tk.Entry)
+        entry = self.find(dlg, tk.Entry)
         entry.delete(0, "end")
         entry.insert(0, "新圖")
         hw.focus_and_select()
@@ -888,6 +888,101 @@ class TestEditorFeatures(UiTestCase):
         hw.flush_pending_edits()
         self.assertEqual(self.on_disk(), ["42"])
         self.assertEqual(self.images, [])
+
+    def _slow_save(self) -> tuple[threading.Event, threading.Event, list[int]]:
+        """讓存檔停在半途：回傳（已開始、放行、每次寫入的圖層數）。"""
+        from quick_num_snap.history_window import save_updated_capture_layers as real
+
+        started, release, written = threading.Event(), threading.Event(), []
+
+        def _save(cap, base, session, rendered=None):
+            started.set()
+            release.wait(10)
+            written.append(len(session.items))
+            return real(cap, base, session, rendered)
+
+        p = patch("quick_num_snap.history_window.save_updated_capture_layers", side_effect=_save)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(release.set)
+        self.wait_for_saves = False
+        return started, release, written
+
+    def test_editing_continues_while_saving_and_last_version_wins(self) -> None:
+        hw = self.open()
+        started, release, written = self._slow_save()
+        self.click(self.c, *self.at(50, 50))
+        self.assertTrue(started.wait(5))
+        for x in (150, 250, 350):  # 第一次存檔還卡著，照樣可以繼續標
+            self.click(self.c, *self.at(x, 50))
+        self.assertEqual(len(hw._session.items), 4)
+        self.assertEqual(len(self.images), 4)  # 剪貼簿不等存檔
+        self.assertEqual(written, [])
+        release.set()
+        hw._saver.wait()
+        self.assertEqual(written, [1, 4])  # 中間兩版直接被最後一版取代，副本也不受後來的編輯影響
+        self.assertEqual(self.on_disk(), ["1", "2", "3", "4"])
+        self.assertEqual(hw._cards.entries[0]["pill"].cget("text"), " 4 ")
+        with Image.open(hw.captures[0].png_path) as im:
+            self.assertIsNone(ImageChops.difference(im.convert("RGB"), self.images[-1]).getbbox())
+
+    def test_switching_image_or_renaming_waits_for_background_save(self) -> None:
+        hw = self.open(("甲", "乙"))
+        first = hw._selected_capture_idx
+        started, release, _ = self._slow_save()
+        self.click(self.c, *self.at(50, 50))
+        self.assertTrue(started.wait(5))
+        threading.Timer(0.2, release.set).start()
+        hw._on_card_click(1 - first)
+        self.assertEqual(hw._session.items, [])
+        self.assertEqual(len(load_capture_layers(hw.captures[first])[1].items), 1)
+        hw._on_card_click(first)
+        self.assertEqual(len(hw._session.items), 1)
+
+        started.clear()
+        release.clear()
+        self.click(self.c, *self.at(150, 50))
+        self.assertTrue(started.wait(5))
+        hw._prompt_rename()
+        dlg = next(w for w in hw.win.winfo_children() if isinstance(w, tk.Toplevel))
+        entry = self.find(dlg, tk.Entry)
+        entry.delete(0, "end")
+        entry.insert(0, "改名後")
+        threading.Timer(0.2, release.set).start()
+        self.key(entry, "Return")
+        renamed = hw.captures[first]
+        self.assertEqual(renamed.stem, "改名後")
+        self.assertEqual(len(load_capture_layers(renamed)[1].items), 2)
+
+    def test_no_garbage_collection_in_background_thread(self) -> None:
+        """背景回收到 Tk 圖片會等主執行緒，主執行緒又在等背景存檔：兩邊互等會讓編輯視窗卡死。"""
+        saver, seen = LatestJob("test"), []
+        self.assertTrue(gc.isenabled())
+        for _ in range(20):
+            saver.submit(lambda: seen.append(gc.isenabled()), lambda _r, exc: self.assertIsNone(exc))
+        saver.wait()
+        self.assertTrue(seen)
+        self.assertFalse(any(seen))
+        self.assertTrue(gc.isenabled())
+
+    def test_background_save_result_appears_without_further_input(self) -> None:
+        hw = self.open()
+        self.wait_for_saves = False
+        self.click(self.c, *self.at(50, 50))
+        done = tk.BooleanVar(self.root, False)
+
+        def _check(left: int = 200) -> None:
+            if hw._cards.entries[0]["pill"] is not None or not left:
+                done.set(True)
+            else:
+                self.root.after(20, _check, left - 1)
+
+        _check()
+        self.root.wait_variable(done)
+        self.assertEqual(hw._cards.entries[0]["pill"].cget("text"), " 1 ")
+        self.root.after(80, lambda: done.set(True))
+        self.root.wait_variable(done)
+        self.assertIsNone(hw._save_timer)  # 沒有存檔時不持續輪詢
 
     def test_undo_during_stroke_or_drag_and_after_reload(self):
         hw = self.open()
@@ -937,6 +1032,51 @@ class TestEditorFeatures(UiTestCase):
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "1", "2"])
 
+    def test_pan_tool_moves_view_without_editing(self) -> None:
+        hw, c = self.open(), self.c
+        self.click(c, *self.at(120, 100))
+        hw._edit.add_text("說明", 250, 200)
+        hw._apply()
+        before, copies, undo = hw._session.to_list(), len(self.images), hw._edit.undo_count
+
+        self.key(c, "g")
+        self.assertEqual((hw._edit.tool, hw._edit.selected, str(c.cget("cursor"))), ("pan", None, "hand2"))
+        self.assertEqual(hw._tool_btns["pan"].cget("bg"), ui.SELECT)
+        # 從標註上、空白處、圖片外開始拖曳，都只移動畫面
+        for start in (self.at(120, 100), self.at(400, 250), (3, 3)):
+            x, y = hw._off_x, hw._off_y
+            self.drag(c, start, (int(start[0]) + 60, int(start[1]) + 35))
+            self.assertAlmostEqual(hw._off_x - x, 60, delta=1)
+            self.assertAlmostEqual(hw._off_y - y, 35, delta=1)
+            self.assertEqual(str(c.cget("cursor")), "hand2")
+        for name, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            x, y = hw._off_x, hw._off_y
+            self.key(c, name)
+            self.assertEqual((round(hw._off_x - x), round(hw._off_y - y)),
+                             (round(dx * 40 * hw.ui_scale), round(dy * 40 * hw.ui_scale)))
+        # 其他會改到標註的操作全部沒有作用
+        self.click(c, *self.at(120, 100), button=3)
+        self.click(c, *self.at(250, 200))
+        self.click(c, *self.at(250, 200))
+        self.assertFalse(hw._text_dialog_open())
+        self.key(c, "Delete", "BackSpace", "5", "bracketright")
+        scale = hw._disp_scale
+        x, y = map(int, self.at(120, 100))
+        c.event_generate("<MouseWheel>", x=x, y=y, delta=120)
+        self.assertGreater(hw._disp_scale, scale)
+        self.assertIsNone(hw._edit.typing)
+        self.assertEqual((hw._session.to_list(), len(self.images), hw._edit.undo_count), (before, copies, undo))
+
+        # 換圖後也不會選取圖層；Ctrl+Z 仍可用，切回序號就能繼續標註
+        hw._load_capture_into_editor(0)
+        self.assertIsNone(hw._edit.selected)
+        self.key(c, "b")
+        self.click(c, *self.at(350, 100))
+        self.assertEqual(self.on_disk(), ["1", "說明", "2"])
+        self.key(c, "g")
+        self.key(c, "z", state=CTRL)
+        self.assertEqual((self.on_disk(), hw._edit.selected), (["1", "說明"], None))
+
     def test_tool_rail_fits_at_minimum_size(self) -> None:
         for dpi in (1.0, 1.5):
             with self.subTest(dpi=dpi), \
@@ -946,7 +1086,7 @@ class TestEditorFeatures(UiTestCase):
                 hw.win.geometry("%dx%d" % hw.win.minsize())
                 hw.win.update()
                 bottom = hw.editor_canvas.winfo_rooty() + hw.editor_canvas.winfo_height()
-                for mode, _key, _name in ui.EXTRA_TOOLS:
+                for mode in (tool.mode for tool in EXTRA_TOOLS):
                     btn = hw._tool_btns[mode]
                     self.assertTrue(btn.winfo_ismapped(), mode)
                     self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom + 2, mode)
@@ -993,6 +1133,53 @@ class TestEditorFeatures(UiTestCase):
         self.assertIsNone(hw._session.crop)
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow"])
+
+    def test_text_dialog_picks_simple_or_vivid_style(self) -> None:
+        hw, c = self.open(), self.c
+
+        def dialog() -> tuple[tk.Entry, dict[str, tk.Button]]:
+            hw._text_dialog.update()
+            self.assert_buttons_fit(hw._text_dialog, ["簡單", "鮮豔", "確定", "取消"])
+            entry, buttons, pending = None, {}, [hw._text_dialog]
+            while pending:
+                w = pending.pop()
+                pending.extend(w.winfo_children())
+                if isinstance(w, tk.Entry):
+                    entry = w
+                elif isinstance(w, tk.Button):
+                    buttons[w.cget("text")] = w
+            return entry, buttons
+
+        def styles() -> list[str | None]:
+            return [i.style for i in load_capture_layers(hw.captures[0])[1].items]
+
+        self.key(c, "t")
+        self.click(c, *self.at(120, 80))
+        entry, buttons = dialog()
+        self.assertEqual(buttons["Aa 簡單"].cget("bg"), ui.SELECT)  # 預設維持原本的樣式
+        entry.insert(0, "重點")
+        buttons["Aa 鮮豔"].invoke()
+        self.assertEqual(entry.get(), "重點")
+        buttons["確定 (Enter)"].invoke()
+        self.assertEqual(styles(), ["vivid"])
+
+        # 下一個文字沿用上次的樣式；按取消不會改變
+        self.click(c, *self.at(300, 200))
+        _entry, buttons = dialog()
+        self.assertEqual(buttons["Aa 鮮豔"].cget("bg"), ui.SELECT)
+        buttons["Aa 簡單"].invoke()
+        buttons["取消 (Esc)"].invoke()
+        self.assertEqual((styles(), hw._text_style), (["vivid"], "vivid"))
+
+        # 雙擊既有文字可以換樣式，Ctrl+Z 復原
+        for _ in range(2):
+            self.click(c, *self.at(120, 80))
+        _entry, buttons = dialog()
+        buttons["Aa 簡單"].invoke()
+        buttons["確定 (Enter)"].invoke()
+        self.assertEqual(styles(), [None])
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(styles(), ["vivid"])
 
     def test_filled_boxes_and_line_save_from_editor(self) -> None:
         hw, c = self.open(), self.c

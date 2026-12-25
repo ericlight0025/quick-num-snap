@@ -14,6 +14,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw, ImageFont
 
 from quick_num_snap.annotator import AnnotationSession
+from quick_num_snap.capture_list import pick_readable_snippet
 from quick_num_snap.capture_overlay import CaptureOverlay, OcrSaveCoordinator
 from quick_num_snap.config import AppConfig
 from quick_num_snap.history_window import HistoryWindow
@@ -327,7 +328,7 @@ class TestAnnotatorAndLayers(unittest.TestCase):
 
     def test_readable_snippet_skips_gibberish(self) -> None:
         raw = "ZUZb/| d/ö —C¯t¯\n↑\n訂單編號 ORD-2026-8891"
-        self.assertEqual(HistoryWindow.pick_readable_snippet(raw), "訂單編號 ORD-2026-8891")
+        self.assertEqual(pick_readable_snippet(raw), "訂單編號 ORD-2026-8891")
 
 
 class TestPenToolsInteraction(unittest.TestCase):
@@ -396,6 +397,7 @@ class TestPenToolsInteraction(unittest.TestCase):
                     for mode in ("pen", "highlighter"):
                         hw._tool_btns[mode].invoke()
                         self._drag(canvas, (cx - 50, cy), (cx + 50, cy + 10))
+                    hw._saver.wait()
                     _, reloaded = load_capture_layers(hw.captures[0])
                     self.assertEqual([it.kind for it in reloaded.items], ["pen", "highlighter"])
                     hw.win.destroy()
@@ -790,17 +792,6 @@ class TestClipboardErrorReportingAndLogging(unittest.TestCase):
             self.assertEqual(seen, ["exit"])
         finally:
             host.stop()
-
-
-def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, _pattern: str | None) -> unittest.TestSuite:
-    # 共用編輯邏輯的純 Python 測試放在 test_editing.py，可在非 Windows 平台單獨執行；
-    # 這裡一併載入，既有的測試指令與 GitHub Actions 不必修改就會執行。
-    try:
-        from tests import test_editing
-    except ImportError:  # 直接執行 python tests/test_quick_num_snap.py
-        import test_editing
-    tests.addTests(loader.loadTestsFromModule(test_editing))
-    return tests
 
 
 if __name__ == "__main__":

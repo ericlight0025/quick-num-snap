@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -69,14 +70,38 @@ class AppConfig:
         return asdict(self)
 
 
+def _valid_value(value: object, default: object) -> object | None:
+    """型別正確就回傳可用的值，否則回傳 None。寫成字串的數字（例如 "50"）照數字使用。"""
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else None
+    if isinstance(default, str):
+        return value if isinstance(value, str) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        return number if isinstance(default, float) else int(number)
+    except (ValueError, OverflowError):
+        return None
+
+
 def load_config(config_path: Path | None = None) -> AppConfig:
     target = config_path or DEFAULT_CONFIG_PATH
     if not target.exists():
         return AppConfig()
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-        valid_keys = AppConfig.__dataclass_fields__.keys()
-        filtered = {k: v for k, v in raw.items() if k in valid_keys}
+        filtered = {}
+        for key, default in AppConfig().to_dict().items():
+            if key not in raw:
+                continue
+            value = _valid_value(raw[key], default)
+            if value is None:
+                logger.warning("設定檔的 %s 不是有效的值，改用預設值 %r", key, default)
+            else:
+                filtered[key] = value
         return AppConfig(**filtered)
     except Exception as exc:
         logger.warning("讀取設定檔 %s 失敗，改用預設設定：%s", target, exc)

@@ -7,7 +7,10 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageTk
 
-from .annotator import HIGHLIGHTER_DEFAULT_HEX, PEN_DEFAULT_HEX, AnnotationItem, ToolMode, get_item_sprite
+from .annotator import (
+    HIGHLIGHTER_DEFAULT_HEX, PEN_DEFAULT_HEX, VIVID_TEXT_HEX, AnnotationItem, TextStyle, get_item_sprite,
+)
+from .tool_defs import EXTRA_TOOLS, RED_TINT, YELLOW_TINT, ToolMode
 
 PANEL = "#25252A"
 SURFACE = "#1E1E22"
@@ -55,6 +58,7 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         "crop": [(7, 2, 7, 17, 22, 17), (2, 7, 17, 7, 17, 22)],
         "snip": [(8, 3, 3, 3, 3, 8), (14, 3, 19, 3, 19, 8), (3, 14, 3, 19, 8, 19),
                  (18, 13, 18, 23), (13, 18, 23, 18)],
+        "pan": [(5, 2, 5, 19, 9, 15, 12, 22, 15, 21, 12, 14, 18, 14, 5, 2)],
         "eraser": [(8, 20, 3, 15, 14, 4, 21, 11, 12, 20, 8, 20), (8, 10, 15, 17), (8, 20, 22, 20)],
     }
     im = Image.new("RGBA", (120, 120))
@@ -102,24 +106,12 @@ def button(parent: tk.Misc, text: str, action: Callable, scale: float, *,
     return btn
 
 
-# 編輯視窗才有的進階工具：圖示＋快捷鍵，維持單列工具列寬度。名稱用於狀態列提示。
-EXTRA_TOOLS: tuple[tuple[ToolMode, str, str], ...] = (
-    ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"),
-    ("solid", "F", "實心方框"), ("hlrect", "Y", "醒目提示方框"), ("arrow", "A", "箭頭"), ("line", "L", "線條"),
-    ("text", "T", "文字"), ("mosaic", "X", "馬賽克"), ("crop", "C", "裁切"),
-    ("snip", "N", "擷取成新圖"), ("eraser", "E", "橡皮擦"),
-)
-
-
-RAIL_COLORS = {"rect": "#FF9396", "ellipse": "#FF9396", "arrow": "#FF9396", "line": "#FF9396", "hlrect": "#F9D86A"}
-
-
 def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
     group = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
     group.pack(side="left")
     buttons = {}
-    for mode, label, color in (("badge", "序號  B", INK), ("pen", "紅筆  P", "#FF9396"),
-                               ("highlighter", "螢光筆  H", "#F9D86A")):
+    for mode, label, color in (("badge", "序號  B", INK), ("pen", "紅筆  P", RED_TINT),
+                               ("highlighter", "螢光筆  H", YELLOW_TINT)):
         btn = button(group, label, lambda m=mode: choose(m), scale, glyph=mode, color=color)
         btn.pack(side="left", padx=1)
         buttons[mode] = btn
@@ -127,18 +119,18 @@ def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.
 
 
 def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
-    """畫布左側的直排工具列（矩形、圓形、實心、醒目提示、箭頭、線條、文字、馬賽克、裁切、擷取成新圖、橡皮擦），不佔上方工具列寬度。
+    """畫布左側的直排工具列，不佔上方工具列寬度。
 
     視窗太矮放不下一欄時自動排成多欄，按鈕不會被擠出畫面。
     """
     rail = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
     rail.pack(side="left", fill="y")
     buttons = {}
-    for mode, key, _name in EXTRA_TOOLS:
-        btn = button(rail, key, lambda m=mode: choose(m), scale, glyph=mode,
-                     color=RAIL_COLORS.get(mode, TEXT))
+    for tool in EXTRA_TOOLS:
+        btn = button(rail, tool.keys[0].upper(), lambda m=tool.mode: choose(m), scale, glyph=tool.mode,
+                     color=tool.tint or TEXT)
         btn.configure(padx=round(6 * scale), pady=round(3 * scale), anchor="w")
-        buttons[mode] = btn
+        buttons[tool.mode] = btn
 
     def arrange(height: int) -> None:
         tallest = max(btn.winfo_reqheight() for btn in buttons.values())
@@ -169,9 +161,9 @@ def stroke_name(kind: str, color: str) -> str:
 def stroke_tint(kind: str, color: str) -> str:
     """深色介面上代表筆色的文字顏色：混入白色，黑色等深色才看得清楚。"""
     if color == PEN_DEFAULT_HEX:
-        return "#FF9396"
+        return RED_TINT
     if color == HIGHLIGHTER_DEFAULT_HEX:
-        return "#F9D86A"
+        return YELLOW_TINT
     rgb = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
     mix = 0.7 if sum(rgb) < 240 else 0.35
     return "#" + "".join(f"{round(v + (255 - v) * mix):02X}" for v in rgb)
@@ -271,6 +263,30 @@ def text_area(parent: tk.Misc, scale: float, *, undo: bool = False) -> tk.Text:
     box.pack(fill="both", expand=True)
     scrolling(box)
     return box
+
+
+def text_style_picker(parent: tk.Misc, scale: float, current: TextStyle | None,
+                      on_pick: Callable[[], None]) -> Callable[[], TextStyle | None]:
+    """文字樣式的「簡單／鮮豔」二選一。回傳取得目前選擇的函式。"""
+    chosen = current
+    group = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
+    group.pack(side="left")
+    buttons: dict[TextStyle | None, tk.Button] = {}
+
+    def pick(style: TextStyle | None) -> None:
+        nonlocal chosen
+        chosen = style
+        for key, btn in buttons.items():
+            btn.configure(bg=SELECT if key == style else CANVAS,
+                          activebackground="#5B4980" if key == style else BUTTON)
+
+    for style, label, color in ((None, "Aa 簡單", TEXT), ("vivid", "Aa 鮮豔", VIVID_TEXT_HEX)):
+        btn = button(group, label, lambda v=style: (pick(v), on_pick()), scale, color=color)
+        btn.configure(font=font(scale, 12, style == "vivid"), activeforeground=color, pady=round(4 * scale))
+        btn.pack(side="left", padx=1)
+        buttons[style] = btn
+    pick(current)
+    return lambda: chosen
 
 
 class SpriteCache:
