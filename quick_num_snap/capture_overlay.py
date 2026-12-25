@@ -9,13 +9,14 @@ from typing import Callable
 from PIL import Image, ImageEnhance, ImageTk
 
 from . import studio as ui
-from .annotator import AnnotationSession, ToolMode, stroke_width_for
+from .annotator import AnnotationSession, stroke_width_for
 from .config import AppConfig
 from .editing import STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .input_dialog import ask_text
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
 from .storage import PendingText, SavedCapture, finish_pending_text, pending_text, save_capture_pair, update_capture_text
+from .tool_defs import ToolMode
 from .win32_bridge import (
     copy_image_to_clipboard,
     copy_text_to_clipboard,

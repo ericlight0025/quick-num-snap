@@ -17,6 +17,7 @@ from quick_num_snap.config import AppConfig
 from quick_num_snap.history_window import HistoryWindow
 from quick_num_snap.ocr_engine import OcrOutcome, WindowsOcrWorker
 from quick_num_snap.storage import list_recent_captures, load_capture_layers, save_capture_pair
+from quick_num_snap.tool_defs import EXTRA_TOOLS
 
 SHIFT, CTRL, BUTTON1, BUTTON2 = 0x0001, 0x0004, 0x0100, 0x0200
 
@@ -1041,7 +1042,7 @@ class TestEditorFeatures(UiTestCase):
                 hw.win.geometry("%dx%d" % hw.win.minsize())
                 hw.win.update()
                 bottom = hw.editor_canvas.winfo_rooty() + hw.editor_canvas.winfo_height()
-                for mode, _key, _name in ui.EXTRA_TOOLS:
+                for mode in (tool.mode for tool in EXTRA_TOOLS):
                     btn = hw._tool_btns[mode]
                     self.assertTrue(btn.winfo_ismapped(), mode)
                     self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom + 2, mode)

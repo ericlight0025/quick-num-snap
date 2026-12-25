@@ -12,7 +12,7 @@ from PIL import Image, ImageTk
 
 from . import __version__, studio as ui
 from .annotator import (
-    DEFAULT_STROKE_COLORS, AnnotationSession, TextStyle, ToolMode, normalize_hex_color, stroke_width_for,
+    DEFAULT_STROKE_COLORS, AnnotationSession, TextStyle, normalize_hex_color, stroke_width_for,
 )
 from .config import AppConfig
 from .editing import ARROW_KEYS, DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
@@ -29,6 +29,7 @@ from .storage import (
     save_updated_capture_layers,
     update_capture_text,
 )
+from .tool_defs import EXTRA_TOOLS, TOOL_BY_MODE, TOOLS, ToolMode
 from .win32_bridge import (
     copy_image_to_clipboard,
     copy_text_to_clipboard,
@@ -42,19 +43,8 @@ logger = get_logger("editor")
 
 # 每種有效修改存檔後顯示的訊息
 _SAVED_MESSAGES = {
-    "badge": "已新增序號並複製圖片",
+    **{t.mode: t.saved for t in TOOLS if t.saved},
     "number": "已標上數字並同步剪貼簿",
-    "pen": "已新增畫筆標記並同步剪貼簿",
-    "highlighter": "已新增螢光筆標記並同步剪貼簿",
-    "rect": "已新增矩形框並同步剪貼簿",
-    "ellipse": "已新增圓形框並同步剪貼簿",
-    "solid": "已新增實心方框並同步剪貼簿",
-    "hlrect": "已新增醒目提示方框並同步剪貼簿",
-    "arrow": "已新增箭頭並同步剪貼簿",
-    "line": "已新增線條並同步剪貼簿",
-    "text": "已更新文字方塊並同步剪貼簿",
-    "mosaic": "已加上馬賽克並同步剪貼簿",
-    "crop": "已更新裁切範圍並同步剪貼簿",
     "move": "已移動圖層並更新剪貼簿",
     "nudge": "已微調圖層位置並同步剪貼簿",
     "resize": "已調整圖層大小並同步剪貼簿",
@@ -66,29 +56,14 @@ _SAVED_MESSAGES = {
 }
 
 # 遮住內容的修改：提醒使用者只有輸出的圖片被遮，配對的文字檔與復原用的原圖仍是完整內容。
-_REDACTING_CHANGES = ("mosaic", "solid", "crop")
+_REDACTING_CHANGES = tuple(t.mode for t in TOOLS if t.redacts)
 _REDACT_REMINDER = "　注意：.txt 與 .layers 原圖仍有完整內容，請只分享圖片"
 _REMINDER_MS = 6000
 _STATUS_MS = 2200
 
-# 切換工具時在狀態列顯示的操作說明
-_TOOL_HINTS = {
-    "badge": "序號：點空白處依序標號，按住圖層可拖曳移動",
-    "pen": "畫筆：拖曳畫線，按住 Shift 畫直線，圖片下方可換顏色",
-    "highlighter": "螢光筆：拖曳標記，按住 Shift 畫直線，圖片下方可換顏色",
-    "rect": "矩形框：拖曳框出重點，按住 Shift 畫正方形",
-    "ellipse": "圓形框：拖曳圈出重點，按住 Shift 畫正圓",
-    "solid": "實心方框：拖曳蓋上不透明黑色方塊，按住 Shift 畫正方形",
-    "hlrect": "醒目提示方框：拖曳蓋上半透明黃色，底下的字仍看得到，按住 Shift 畫正方形",
-    "arrow": "箭頭：從起點拖到目標，按住 Shift 鎖定 45 度",
-    "line": "線條：拖曳畫直線，按住 Shift 鎖定 45 度",
-    "text": "文字：點空白處輸入說明文字（可打中文），可選簡單或鮮豔樣式，雙擊文字可修改",
-    "mosaic": "馬賽克：拖曳蓋住要遮的個資",
-    "crop": "裁切：拖曳選出要保留的範圍，單點一下取消裁切，Ctrl+Z 可復原",
-    "snip": "擷取成新圖：在圖片上拖曳框選，放開後另存成新的一張，原圖不變",
-    "eraser": "橡皮擦：點一下或拖過標註，整筆擦掉，Ctrl+Z 可復原",
-    "pan": "移動畫面：按住拖曳或按方向鍵移動圖片，不會改到標註；滾輪縮放，Ctrl+0 回到適應視窗",
-}
+# 底部快捷鍵列列出所有進階工具
+_SHORTCUTS_TEXT = "   ·   ".join((
+    "數字鍵直接標記", " ".join(f"{t.keys[0].upper()} {t.short}" for t in EXTRA_TOOLS), "滾輪縮放", "Ctrl+Z 復原"))
 
 
 class HistoryWindow:
@@ -274,7 +249,7 @@ class HistoryWindow:
         self._status_lbl = tk.Label(footer, textvariable=self._status_var, bg=ui.SURFACE,
                                     font=ui.font(s, 12), anchor="w")
         self._status_lbl.pack(side="left")
-        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   G 移動畫面 U 框 O 圓 F 實心 Y 醒目 A 箭頭 L 線條 T 文字 X 馬賽克 C 裁切 N 擷取成新圖   ·   滾輪縮放   ·   Ctrl+Z 復原",
+        self._shortcuts = tk.Label(footer, text=_SHORTCUTS_TEXT,
                  bg=ui.SURFACE, fg=ui.MUTED, anchor="w", font=ui.font(s, 11))
         self._shortcuts.pack(side="left", fill="x", expand=True, padx=gap)
         tk.Frame(self.win, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
@@ -419,14 +394,10 @@ class HistoryWindow:
             self._layer_indices = self._session.ordered_indices_for_render()[::-1]
             self._layer_count.set(f"圖層   {len(rows)}")
             box.delete(0, "end")
-            names = {"number": "數字", "badge": "序號",
-                     "rect": "矩形", "ellipse": "圓形", "solid": "實心方框",
-                     "hlrect": "醒目提示", "arrow": "箭頭", "line": "線條", "text": "文字", "mosaic": "馬賽克"}
-            colors = {"rect": "#FF9396", "ellipse": "#FF9396",
-                      "arrow": "#FF9396", "line": "#FF9396", "hlrect": "#F9D86A"}
             for i in self._layer_indices:
                 kind, text, color = rows[i]
-                name, fg = names.get(kind, kind), colors.get(kind, ui.TEXT)
+                tool = TOOL_BY_MODE.get(kind)  # 多位數字是直接打字產生的，沒有對應的工具
+                name, fg = (tool.layer, tool.tint or ui.TEXT) if tool else ("數字", ui.TEXT)
                 if kind in STROKE_TOOLS:
                     color = normalize_hex_color(color) or DEFAULT_STROKE_COLORS[kind]
                     name, fg = ui.stroke_name(kind, color), ui.stroke_tint(kind, color)
@@ -1015,9 +986,7 @@ class HistoryWindow:
         self.editor_canvas.focus_set()
 
     def _show_tool_hint(self) -> None:
-        hint = _TOOL_HINTS.get(self._edit.tool)
-        if hint:
-            self._flash_status(hint)
+        self._flash_status(TOOL_BY_MODE[self._edit.tool].hint)
 
     def _refresh_tool_button_styles(self) -> None:
         ui.select_tool(self._tool_btns, self._edit.tool)

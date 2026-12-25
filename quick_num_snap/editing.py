@@ -14,14 +14,15 @@ from dataclasses import dataclass
 import math
 
 from .annotator import (
-    DEFAULT_STROKE_COLORS, AnnotationItem, AnnotationSession, TextStyle, ToolMode, normalize_hex_color,
+    DEFAULT_STROKE_COLORS, AnnotationItem, AnnotationSession, TextStyle, normalize_hex_color,
 )
+from .tool_defs import BASIC_TOOLS, EXTRA_TOOLS, TOOLS, ToolMode, modes_with_shape, tool_keys
 
 UNDO_LIMIT = 50
 STROKE_TOOLS = ("pen", "highlighter")
 # 拖曳兩點即完成的工具：各種方框、圓形框、箭頭、線條、馬賽克、裁切範圍，以及擷取成新圖的範圍。
-SHAPE_TOOLS = ("rect", "ellipse", "arrow", "mosaic", "crop", "snip", "solid", "hlrect", "line")
-LINE_TOOLS = ("arrow", "line")  # 以長度而非寬高判斷，Shift 鎖定 45 度
+SHAPE_TOOLS = modes_with_shape("outline", "fill", "mosaic", "region")
+LINE_TOOLS = tuple(t.mode for t in TOOLS if t.straight)  # 以長度而非寬高判斷，Shift 鎖定 45 度
 # 按住拖曳一定是畫新東西（不會抓起既有圖層）的工具
 DRAW_TOOLS = STROKE_TOOLS + SHAPE_TOOLS
 MAX_TYPING_LEN = 24
@@ -35,15 +36,9 @@ _NUMPAD = {
     "KP_5": "5", "KP_6": "6", "KP_7": "7", "KP_8": "8", "KP_9": "9",
     "KP_Decimal": ".", "KP_Subtract": "-", "KP_Add": "+", "KP_Divide": "/",
 }
-_TOOL_KEYS: dict[str, ToolMode] = {
-    "b": "badge", "v": "badge", "p": "pen", "r": "pen", "h": "highlighter", "m": "highlighter",
-}
-# 只在編輯視窗啟用的進階工具快捷鍵（擷圖畫面維持精簡）。字母避開既有的 B V P R H M 與 Ctrl 組合鍵。
-EXTRA_TOOL_KEYS: dict[str, ToolMode] = {
-    "u": "rect", "o": "ellipse", "a": "arrow", "t": "text", "x": "mosaic", "c": "crop",
-    "n": "snip", "f": "solid", "y": "hlrect", "l": "line", "e": "eraser",
-    "g": "pan",
-}
+_TOOL_KEYS = tool_keys(BASIC_TOOLS)
+# 只在編輯視窗啟用的進階工具快捷鍵（擷圖畫面維持精簡）。
+EXTRA_TOOL_KEYS = tool_keys(EXTRA_TOOLS)
 ARROW_KEYS = {"Left": (-1.0, 0.0), "Right": (1.0, 0.0), "Up": (0.0, -1.0), "Down": (0.0, 1.0)}
 
 
