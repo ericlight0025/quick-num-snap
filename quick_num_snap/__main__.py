@@ -12,16 +12,16 @@ from tkinter import messagebox
 import traceback
 from types import TracebackType
 
-from .capture_overlay import CaptureOverlay, CaptureResult
+from .capture_overlay import CaptureOverlay, CaptureResult, OcrSaveCoordinator
 from .config import HOTKEY_FIELDS, AppConfig, load_config, save_config
 from PIL import Image
 
 from .history_window import HistoryWindow
 from .hotkey_settings import HotkeySettingsDialog
 from .logging_utils import get_logger, setup_logging
-from .ocr_engine import WindowsOcrWorker
+from .ocr_engine import OcrOutcome, WindowsOcrWorker
 from .pin_window import PinWindow
-from .storage import list_recent_captures, load_last_region, save_last_region
+from .storage import SavedCapture, list_recent_captures, load_last_region, save_last_region
 from .win32_bridge import (
     SingleInstanceMutex,
     Win32TrayAndHotkeyHost,
@@ -307,6 +307,24 @@ class QuickNumSnapApp:
         if self._history_win is not None and self._history_win.win.winfo_exists():
             self._history_win.notify_ocr_updated(txt_path, text)
 
+    def recognize_saved_image(self, saved: SavedCapture, image: Image.Image) -> None:
+        """在背景辨識編輯視窗擷取出的新圖，完成後寫入它的 .txt；期間改名或手動輸入的文字都不會被蓋掉。"""
+        if not self.config.ocr_enabled:
+            return
+        coord = OcrSaveCoordinator()
+        coord.bind_saved_path_or_flush(saved.txt_path, saved.text, None)
+
+        def _done(outcome: OcrOutcome) -> None:
+            path = coord.on_ocr_completed(outcome.text if outcome.ok else "")
+            if path is not None:
+                try:
+                    self.root.after(0, self._on_late_ocr, path, coord.ocr_text)
+                except (RuntimeError, tk.TclError):
+                    pass  # 程式正在關閉；文字已經寫入檔案
+
+        self._saved_ocr = [event for event in self._saved_ocr if not event.is_set()]
+        self._saved_ocr.append(self.ocr_worker.recognize_async(image, _done))
+
     def _remember_saved_ocr(self, result: CaptureResult | None) -> None:
         self._saved_ocr = [event for event in self._saved_ocr if not event.is_set()]
         if result is not None and result.ocr_done is not None and not result.ocr_done.is_set():
@@ -356,6 +374,7 @@ class QuickNumSnapApp:
             on_command=self.handle_command,
             on_pin=self.pin_image,
             on_colors_changed=self.save_stroke_colors,
+            on_new_image=self.recognize_saved_image,
         )
         if select_stem:
             self._history_win.focus_and_select(target_stem=select_stem)

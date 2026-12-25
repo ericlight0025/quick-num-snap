@@ -50,6 +50,8 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         "text": [(5, 6, 5, 4, 19, 4, 19, 6), (12, 4, 12, 20), (9, 20, 15, 20)],
         "mosaic": [],
         "crop": [(7, 2, 7, 17, 22, 17), (2, 7, 17, 7, 17, 22)],
+        "snip": [(8, 3, 3, 3, 3, 8), (14, 3, 19, 3, 19, 8), (3, 14, 3, 19, 8, 19),
+                 (18, 13, 18, 23), (13, 18, 23, 18)],
     }
     im = Image.new("RGBA", (120, 120))
     draw = ImageDraw.Draw(im)
@@ -98,6 +100,7 @@ def button(parent: tk.Misc, text: str, action: Callable, scale: float, *,
 EXTRA_TOOLS: tuple[tuple[ToolMode, str, str], ...] = (
     ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"), ("arrow", "A", "箭頭"),
     ("text", "T", "文字"), ("mosaic", "X", "馬賽克"), ("crop", "C", "裁切"),
+    ("snip", "N", "擷取成新圖"),
 )
 
 
@@ -114,7 +117,7 @@ def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.
 
 
 def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
-    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切），不佔上方工具列寬度。"""
+    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切、擷取成新圖），不佔上方工具列寬度。"""
     rail = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
     rail.pack(side="left", fill="y")
     buttons = {}
@@ -329,7 +332,7 @@ def draw_live_stroke(canvas: tk.Canvas, points: list[tuple[float, float]], tool:
 
 
 def draw_live_shape(canvas: tk.Canvas, tool: str, a: tuple[float, float], b: tuple[float, float], width: int) -> None:
-    """畫出拖曳中的矩形、圓形、箭頭、馬賽克或裁切範圍預覽。座標為畫布座標。"""
+    """畫出拖曳中的矩形、圓形、箭頭、馬賽克、裁切或擷取成新圖的範圍預覽。座標為畫布座標。"""
     canvas.delete("live_stroke")
     (x0, y0), (x1, y1) = a, b
     if tool == "arrow":
