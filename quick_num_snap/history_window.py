@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import math
 import os
 from pathlib import Path
@@ -15,6 +14,7 @@ from .annotator import (
     DEFAULT_STROKE_COLORS, AnnotationSession, TextStyle, normalize_hex_color, stroke_width_for,
 )
 from .background_job import LatestJob
+from .capture_list import CaptureList, framed_thumbnail
 from .config import AppConfig
 from .editing import ARROW_KEYS, DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .input_dialog import ask_text
@@ -66,14 +66,6 @@ _SAVE_POLL_MS = 30
 # 底部快捷鍵列列出所有進階工具
 _SHORTCUTS_TEXT = "   ·   ".join((
     "數字鍵直接標記", " ".join(f"{t.keys[0].upper()} {t.short}" for t in EXTRA_TOOLS), "滾輪縮放", "Ctrl+Z 復原"))
-
-
-def _thumbnail_image(image: Image.Image, box: tuple[int, int]) -> Image.Image:
-    im = image.convert("RGB")
-    im.thumbnail(box, Image.Resampling.LANCZOS)
-    framed = Image.new("RGB", box, (21, 21, 25))
-    framed.paste(im, ((box[0] - im.width) // 2, (box[1] - im.height) // 2))
-    return framed
 
 
 class HistoryWindow:
@@ -224,7 +216,7 @@ class HistoryWindow:
                     if new_text:
                         self.text_box.insert("1.0", new_text)
                     self._update_text_meta_label(new_text)
-                self._update_card(idx)
+                self._cards.update(idx)
                 break
 
     def _build_ui(self) -> None:
@@ -309,24 +301,9 @@ class HistoryWindow:
 
         list_frame = tk.Frame(sidebar, bg=ui.PANEL)
         list_frame.pack(fill="both", expand=True)
-        self._cards_canvas = tk.Canvas(list_frame, bg=ui.PANEL, highlightthickness=0, bd=0)
-        self._cards_canvas.pack(fill="both", expand=True)
-        ui.scrolling(self._cards_canvas)
-        self._cards_inner = tk.Frame(self._cards_canvas, bg=ui.PANEL)
-        self._cards_window = self._cards_canvas.create_window(0, 0, window=self._cards_inner, anchor="nw")
-        self._cards_inner.bind(
-            "<Configure>",
-            lambda _e: self._cards_canvas.configure(scrollregion=self._cards_canvas.bbox("all")),
-        )
-        self._cards_canvas.bind(
-            "<Configure>",
-            lambda e: self._cards_canvas.itemconfigure(self._cards_window, width=e.width),
-        )
-        self._cards_canvas.bind("<MouseWheel>", self._on_cards_wheel)
-        self._cards_inner.bind("<MouseWheel>", self._on_cards_wheel)
-        self._card_widgets: list[dict] = []
-        self._thumb_cache: dict[tuple[str, float], tuple[ImageTk.PhotoImage, tuple[int, int]]] = {}
-        self._layer_count_cache: dict[str, tuple[int, int]] = {}
+        # 讀圖檔前先等背景存檔寫完：Windows 上讀到一半的檔案不能被取代，會讓存檔失敗。
+        self._cards = CaptureList(list_frame, s, self._on_card_click, self._on_card_double_click,
+                                  before_read=self._saver.join)
 
         # 將縮放與檔案資訊移到畫布下緣，避免和標註工具、複製按鈕爭用寬度。
         paned = tk.PanedWindow(self.win, orient="vertical", bg=ui.LINE, sashwidth=round(5 * s),
@@ -469,7 +446,7 @@ class HistoryWindow:
             except (ValueError, FileExistsError, OSError) as exc:
                 return str(exc)
             self.captures[idx] = updated
-            self._update_card(idx)
+            self._cards.update(idx)
             self._update_file_meta_label(updated)
             self._flash_status(f"已重新命名為 {updated.png_path.name}", is_error=False)
             return None
@@ -484,10 +461,11 @@ class HistoryWindow:
         temp_dir = self.config.resolved_temp_dir()
         self.captures = list_recent_captures(temp_dir, limit=self.config.max_temp_items)
         self._count_var.set(f"({len(self.captures)})")
-        self._populate_listbox()
+        self._cards.populate(self.captures)
 
         if not self.captures:
             self._selected_capture_idx = None
+            self._cards.select(None)
             self._base_img = None
             self._edit.load(AnnotationSession(self._default_scale, self.config.badge_color), 0, 0)
             self._saved_revision = self._edit.revision
@@ -506,228 +484,7 @@ class HistoryWindow:
                     break
 
         self._load_capture_into_editor(target_idx)
-        self._scroll_card_into_view(target_idx)
-
-    # ---------------- 縮圖卡片清單 ----------------
-    @staticmethod
-    def pick_readable_snippet(text: str, max_len: int = 22) -> str:
-        """從 OCR 文字挑出第一行「讀得懂」的內容，略過工具列、圖示辨識出的亂碼短行。"""
-        for raw in (text or "").splitlines():
-            line = " ".join(raw.split())
-            if not line:
-                continue
-            meaningful = sum(1 for ch in line if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
-            cjk = sum(1 for ch in line if "\u4e00" <= ch <= "\u9fff")
-            non_space = sum(1 for ch in line if not ch.isspace())
-            if non_space == 0:
-                continue
-            ratio = meaningful / non_space
-            long_enough = cjk >= 2 or meaningful >= 5
-            if ratio >= 0.7 and long_enough:
-                return line if len(line) <= max_len else line[:max_len] + "…"
-        return ""
-
-    @staticmethod
-    def _date_group_label(dt) -> str:
-        from datetime import date, timedelta
-
-        d = dt.date()
-        today = date.today()
-        if d == today:
-            return "今天"
-        if d == today - timedelta(days=1):
-            return "昨天"
-        return d.strftime("%m/%d")
-
-    def _thumb_box(self) -> tuple[int, int]:
-        return int(65 * self.ui_scale), int(44 * self.ui_scale)
-
-    def _get_thumbnail(self, cap: SavedCapture) -> tuple[ImageTk.PhotoImage | None, tuple[int, int]]:
-        try:
-            mtime = cap.png_path.stat().st_mtime
-        except OSError:
-            return None, (0, 0)
-        key = (str(cap.png_path), mtime)
-        cached = self._thumb_cache.get(key)
-        if cached is not None:
-            return cached
-        self._saver.join()  # Windows 上讀到一半的檔案不能被取代，會讓背景存檔失敗
-        try:
-            with open_png(cap.png_path) as im:
-                orig_size = im.size
-                tk_img = ImageTk.PhotoImage(_thumbnail_image(im, self._thumb_box()))
-        except Exception as exc:
-            logger.debug("建立縮圖失敗 %s：%s", cap.png_path, exc)
-            return None, (0, 0)
-        self._thumb_cache[key] = (tk_img, orig_size)
-        return tk_img, orig_size
-
-    def _cached_layer_count(self, cap: SavedCapture) -> int:
-        # 依圖層檔修改時間快取，重新整理清單時不必重讀每一份 JSON。
-        from .storage import layers_json_path_for
-
-        path = layers_json_path_for(cap.png_path.parent, cap.stem)
-        try:
-            mtime = path.stat().st_mtime_ns
-        except OSError:
-            return 0
-        cached = self._layer_count_cache.get(str(cap.png_path))
-        if cached is not None and cached[0] == mtime:
-            return cached[1]
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            items = data.get("items") if isinstance(data, dict) else data
-            # 裁切範圍不是標註圖層，不計入數量
-            count = sum(1 for it in items or [] if not (isinstance(it, dict) and it.get("kind") == "crop"))
-        except Exception:
-            count = 0
-        self._layer_count_cache[str(cap.png_path)] = (mtime, count)
-        return count
-
-    def _bind_card_events(self, widget: tk.Misc, idx: int) -> None:
-        widget.bind("<Button-1>", lambda _e, i=idx: self._on_card_click(i))
-        widget.bind("<Double-Button-1>", lambda _e, i=idx: self._on_card_double_click(i))
-        widget.bind("<Enter>", lambda _e, i=idx: self._set_card_hover(i, True))
-        widget.bind("<Leave>", lambda _e, i=idx: self._set_card_hover(i, False))
-        widget.bind("<MouseWheel>", self._on_cards_wheel)
-
-    def _populate_listbox(self) -> None:
-        """重建整份卡片清單。只在清單內容或順序改變（重新整理）時使用，單張圖片的修改改用 _update_card。"""
-        for child in self._cards_inner.winfo_children():
-            child.destroy()
-        self._card_widgets = []
-        s = self.ui_scale
-
-        last_group = None
-        for idx, cap in enumerate(self.captures):
-            group = self._date_group_label(cap.created_at)
-            if group != last_group:
-                last_group = group
-                hdr = tk.Frame(self._cards_inner, bg=ui.PANEL, padx=int(14 * s), pady=int(8 * s))
-                hdr.pack(fill="x")
-                tk.Label(
-                    hdr,
-                    text=group,
-                    bg=ui.PANEL,
-                    fg=ui.MUTED,
-                    font=ui.font(s, 12, True),
-                ).pack(side="left")
-                tk.Frame(hdr, bg=ui.LINE, height=max(1, int(round(s)))).pack(
-                    side="left", fill="x", expand=True, padx=(int(8 * s), 0), pady=(int(2 * s), 0)
-                )
-                hdr.bind("<MouseWheel>", self._on_cards_wheel)
-            self._card_widgets.append(self._build_card(idx))
-
-        # 已不在清單上的圖片，釋放它們的縮圖與圖層數快取。
-        paths = {str(cap.png_path) for cap in self.captures}
-        for key in [k for k in self._thumb_cache if k[0] not in paths]:
-            del self._thumb_cache[key]
-        for key in [k for k in self._layer_count_cache if k not in paths]:
-            del self._layer_count_cache[key]
-        self._refresh_card_styles()
-
-    def _build_card(self, idx: int) -> dict:
-        s = self.ui_scale
-        card = tk.Frame(self._cards_inner, bg=ui.PANEL, cursor="hand2")
-        card.pack(fill="x", padx=int(6 * s), pady=(0, int(2 * s)))
-
-        accent = tk.Frame(card, bg=ui.PANEL, width=int(3 * s))
-        accent.pack(side="left", fill="y")
-
-        body = tk.Frame(card, bg=ui.PANEL, padx=int(8 * s), pady=int(7 * s))
-        body.pack(side="left", fill="both", expand=True)
-
-        thumb_lbl = tk.Label(
-            body,
-            bg=ui.CANVAS,
-            fg="#475569",
-            bd=0,
-            highlightthickness=max(1, int(round(s))),
-            highlightbackground=ui.LINE,
-        )
-        thumb_lbl.pack(side="left")
-
-        info = tk.Frame(body, bg=ui.PANEL, padx=int(6 * s))
-        info.pack(side="left", fill="both", expand=True)
-
-        title_row = tk.Frame(info, bg=ui.PANEL)
-        title_row.pack(fill="x", pady=(int(4 * s), int(2 * s)))
-
-        title_lbl = tk.Label(title_row, bg=ui.PANEL, fg=ui.TEXT, font=ui.font(s, 13, True), anchor="w")
-        title_lbl.pack(side="left")
-
-        sub_lbl = tk.Label(info, bg=ui.PANEL, fg=ui.MUTED, font=ui.font(s, 11), anchor="w")
-        sub_lbl.pack(fill="x")
-
-        bg_widgets = [card, body, info, title_row, title_lbl, sub_lbl]
-        for w in bg_widgets + [accent, thumb_lbl]:
-            self._bind_card_events(w, idx)
-        entry = {"idx": idx, "card": card, "accent": accent, "bg": bg_widgets, "hover": False,
-                 "thumb": thumb_lbl, "title_row": title_row, "title": title_lbl, "sub": sub_lbl, "pill": None}
-        self._fill_card(entry)
-        return entry
-
-    def _fill_card(self, entry: dict, layer_count: int | None = None) -> None:
-        """依擷圖目前的檔名、縮圖、文字與圖層數更新卡片內容。"""
-        s = self.ui_scale
-        cap = self.captures[entry["idx"]]
-        is_custom = not cap.stem.startswith("snap_")
-        title = cap.stem if is_custom else cap.created_at.strftime("%H:%M:%S")
-        if len(title) > 18:
-            title = title[:18] + "…"
-
-        thumb, orig_size = self._get_thumbnail(cap)
-        snippet = self.pick_readable_snippet(cap.text)
-        if not snippet:
-            dims = f"{orig_size[0]}×{orig_size[1]}" if orig_size[0] else ""
-            snippet = dims if not is_custom else f"{cap.created_at.strftime('%H:%M')}  ·  {dims}"
-        elif is_custom:
-            snippet = f"{cap.created_at.strftime('%H:%M')}  ·  {snippet}"
-        if layer_count is None:
-            layer_count = self._cached_layer_count(cap)
-
-        entry["thumb"].configure(image=thumb if thumb is not None else "", text="" if thumb is not None else "無預覽")
-        entry["title"].configure(text=title)
-        entry["sub"].configure(text=snippet)
-
-        pill = entry["pill"]
-        if layer_count > 0 and pill is None:
-            pill = entry["pill"] = tk.Label(entry["title_row"], bg=ui.ACCENT, fg=ui.CANVAS, font=ui.font(s, 11, True))
-            pill.pack(side="right")
-            self._bind_card_events(pill, entry["idx"])
-        elif layer_count <= 0 and pill is not None:
-            pill.destroy()
-            pill = entry["pill"] = None
-        if pill is not None:
-            pill.configure(text=f" {layer_count} ")
-
-    def _update_card(self, idx: int | None, layer_count: int | None = None) -> None:
-        """只更新一張卡片，保留其他卡片、選取狀態與捲動位置。"""
-        if idx is not None and 0 <= idx < len(self._card_widgets):
-            self._fill_card(self._card_widgets[idx], layer_count)
-
-    def _style_card(self, idx: int | None) -> None:
-        if idx is None or not (0 <= idx < len(self._card_widgets)):
-            return
-        entry = self._card_widgets[idx]
-        if idx == self._selected_capture_idx:
-            bg, accent = ui.SELECT, ui.ACCENT
-        elif entry["hover"]:
-            bg, accent = ui.BUTTON, ui.BUTTON
-        else:
-            bg, accent = ui.PANEL, ui.PANEL
-        entry["accent"].configure(bg=accent)
-        for w in entry["bg"]:
-            w.configure(bg=bg)
-
-    def _refresh_card_styles(self) -> None:
-        for idx in range(len(self._card_widgets)):
-            self._style_card(idx)
-
-    def _set_card_hover(self, idx: int, on: bool) -> None:
-        if 0 <= idx < len(self._card_widgets):
-            self._card_widgets[idx]["hover"] = on
-            self._style_card(idx)
+        self._cards.scroll_into_view(target_idx)
 
     def flush_pending_edits(self) -> None:
         """離開目前這張圖之前，先存下打到一半的數字、未放開的拖曳與尚未儲存的文字修改。"""
@@ -746,25 +503,6 @@ class HistoryWindow:
         self._on_card_click(idx)
         self._prompt_rename()
 
-    def _on_cards_wheel(self, event: tk.Event) -> str:
-        self._cards_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
-        return "break"
-
-    def _scroll_card_into_view(self, idx: int) -> None:
-        if not (0 <= idx < len(self._card_widgets)):
-            return
-        self._cards_inner.update_idletasks()
-        card = self._card_widgets[idx]["card"]
-        total_h = max(1, self._cards_inner.winfo_height())
-        view_h = max(1, self._cards_canvas.winfo_height())
-        top = card.winfo_y()
-        bottom = top + card.winfo_height()
-        cur_top = self._cards_canvas.canvasy(0)
-        if top < cur_top:
-            self._cards_canvas.yview_moveto(top / total_h)
-        elif bottom > cur_top + view_h:
-            self._cards_canvas.yview_moveto(max(0.0, (bottom - view_h) / total_h))
-
     def _load_capture_into_editor(self, idx: int) -> None:
         if not (0 <= idx < len(self.captures)):
             return
@@ -772,10 +510,9 @@ class HistoryWindow:
         self._pan_x = 0.0
         self._pan_y = 0.0
         self._pan_drag_start = None
-        previous, self._selected_capture_idx = self._selected_capture_idx, idx
+        self._selected_capture_idx = idx
         cap = self.captures[idx]
-        self._style_card(previous)
-        self._style_card(idx)
+        self._cards.select(idx)
 
         try:
             base_img, session = load_capture_layers(cap, default_badge_color=self.config.badge_color)
@@ -1027,12 +764,6 @@ class HistoryWindow:
             self._choose_color(color)
         self.editor_canvas.focus_set()
 
-    def _invalidate_thumb_cache_for(self, png_path: Path) -> None:
-        p_str = str(png_path)
-        stale_keys = [k for k in self._thumb_cache if k[0] == p_str]
-        for k in stale_keys:
-            self._thumb_cache.pop(k, None)
-
     def _apply(self, *, sync_clipboard: bool = True) -> None:
         """重畫畫布；共用編輯邏輯有新的有效修改時才存檔並同步剪貼簿，每個事件最多一次。"""
         self._redraw_editor_canvas()
@@ -1055,11 +786,11 @@ class HistoryWindow:
         # 圖層用副本，存檔期間可以繼續編輯。連續修改時，還沒開始寫的舊版會直接被新版取代。
         final_img = self._session.render_onto_image(base)
         layers = self._session.snapshot()
-        box = self._thumb_box()
+        box = self._cards.thumb_box
 
         def _save() -> tuple[float, Image.Image]:
             save_updated_capture_layers(cap, base, layers, final_img)
-            return cap.png_path.stat().st_mtime, _thumbnail_image(final_img, box)
+            return cap.png_path.stat().st_mtime, framed_thumbnail(final_img, box)
 
         self._saver.submit(_save, lambda result, exc: self._on_layers_saved(cap, len(layers.items),
                                                                              final_img.size, result, exc))
@@ -1087,9 +818,8 @@ class HistoryWindow:
         if self._saver.busy:
             return  # 後面還有更新的版本正在寫入同一個檔案，等它完成再更新卡片
         mtime, thumb = result
-        self._invalidate_thumb_cache_for(cap.png_path)
-        self._thumb_cache[(str(cap.png_path), mtime)] = (ImageTk.PhotoImage(thumb), size)
-        self._update_card(next((i for i, c in enumerate(self.captures) if c is cap), None), layer_count)
+        self._cards.set_thumbnail(cap, mtime, thumb, size)
+        self._cards.update(next((i for i, c in enumerate(self.captures) if c is cap), None), layer_count)
 
     def _draw_live_stroke_in_editor(self) -> None:
         stroke = self._edit.stroke
@@ -1472,7 +1202,7 @@ class HistoryWindow:
             update_capture_text(cap.txt_path, new_txt)
             cap.text = new_txt
             self._update_text_meta_label(new_txt)
-            self._update_card(self._selected_capture_idx)
+            self._cards.update(self._selected_capture_idx)
 
     def _save_edited_text(self) -> None:
         if self._selected_capture_idx is None:
@@ -1482,7 +1212,7 @@ class HistoryWindow:
         update_capture_text(cap.txt_path, new_txt)
         cap.text = new_txt
         self._update_text_meta_label(new_txt)
-        self._update_card(self._selected_capture_idx)
+        self._cards.update(self._selected_capture_idx)
         self._flash_status("已儲存文字修改", is_error=False)
 
     def _open_folder(self) -> None:

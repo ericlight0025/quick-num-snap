@@ -14,6 +14,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw, ImageFont
 
 from quick_num_snap.annotator import AnnotationSession
+from quick_num_snap.capture_list import pick_readable_snippet
 from quick_num_snap.capture_overlay import CaptureOverlay, OcrSaveCoordinator
 from quick_num_snap.config import AppConfig
 from quick_num_snap.history_window import HistoryWindow
@@ -327,7 +328,7 @@ class TestAnnotatorAndLayers(unittest.TestCase):
 
     def test_readable_snippet_skips_gibberish(self) -> None:
         raw = "ZUZb/| d/ö —C¯t¯\n↑\n訂單編號 ORD-2026-8891"
-        self.assertEqual(HistoryWindow.pick_readable_snippet(raw), "訂單編號 ORD-2026-8891")
+        self.assertEqual(pick_readable_snippet(raw), "訂單編號 ORD-2026-8891")
 
 
 class TestPenToolsInteraction(unittest.TestCase):

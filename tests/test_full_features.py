@@ -740,23 +740,23 @@ class TestEditorFeatures(UiTestCase):
     def test_editing_keeps_card_scroll_and_selection(self) -> None:
         hw = self.open(tuple(f"第{i}張" for i in range(30)))
         hw._on_card_click(20)
-        hw._cards_canvas.yview_moveto(0.5)
+        hw._cards.canvas.yview_moveto(0.5)
         self.root.update()
-        cards = [e["card"] for e in hw._card_widgets]
-        view = hw._cards_canvas.yview()
+        cards = [e["card"] for e in hw._cards.entries]
+        view = hw._cards.canvas.yview()
         self.click(self.c, *self.at(100, 100))
         hw.text_box.insert("end", "補充")
         hw._save_edited_text()
         self.root.update()
-        self.assertEqual([e["card"] for e in hw._card_widgets], cards)  # 沒有重建卡片
-        self.assertEqual(hw._cards_canvas.yview(), view)
+        self.assertEqual([e["card"] for e in hw._cards.entries], cards)  # 沒有重建卡片
+        self.assertEqual(hw._cards.canvas.yview(), view)
         self.assertEqual(hw._selected_capture_idx, 20)
-        entry = hw._card_widgets[20]
+        entry = hw._cards.entries[20]
         self.assertEqual(entry["card"].cget("bg"), ui.SELECT)
         self.assertEqual(entry["pill"].cget("text"), " 1 ")
         self.assertIn("補充", entry["sub"].cget("text"))
         self.key(self.c, "z", state=CTRL)
-        self.assertIsNone(hw._card_widgets[20]["pill"])
+        self.assertIsNone(hw._cards.entries[20]["pill"])
 
     def test_late_ocr_for_other_capture_does_not_touch_current_edits(self) -> None:
         hw = self.open(("", ""))
@@ -768,7 +768,7 @@ class TestEditorFeatures(UiTestCase):
         other.txt_path.write_text("晚到的辨識結果", encoding="utf-8")  # OCR 背景執行緒寫入
         hw.notify_ocr_updated(other.txt_path, "晚到的辨識結果")
         self.assertEqual(hw.text_box.get("1.0", "end-1c"), "正在輸入")
-        self.assertIn("晚到的辨識結果", hw._card_widgets[other_idx]["sub"].cget("text"))
+        self.assertIn("晚到的辨識結果", hw._cards.entries[other_idx]["sub"].cget("text"))
         self.assertEqual(self.on_disk(), ["1"])
         hw.flush_pending_edits()
         self.assertEqual(current.txt_path.read_text(encoding="utf-8"), "正在輸入")
@@ -813,7 +813,7 @@ class TestEditorFeatures(UiTestCase):
         self.assertFalse(old.png_path.exists())
         self.assertEqual([c.stem for c in list_recent_captures(self.dir)], ["改名後"])
         self.assertEqual(self.on_disk(), ["1"])
-        self.assertIn("改名後", hw._card_widgets[0]["title"].cget("text"))
+        self.assertIn("改名後", hw._cards.entries[0]["title"].cget("text"))
 
     def test_typing_number_in_editor(self) -> None:
         self.open()
@@ -1026,7 +1026,7 @@ class TestEditorFeatures(UiTestCase):
         hw._saver.wait()
         self.assertEqual(written, [1, 4])  # 中間兩版直接被最後一版取代，副本也不受後來的編輯影響
         self.assertEqual(self.on_disk(), ["1", "2", "3", "4"])
-        self.assertEqual(hw._card_widgets[0]["pill"].cget("text"), " 4 ")
+        self.assertEqual(hw._cards.entries[0]["pill"].cget("text"), " 4 ")
         with Image.open(hw.captures[0].png_path) as im:
             self.assertIsNone(ImageChops.difference(im.convert("RGB"), self.images[-1]).getbbox())
 
@@ -1076,14 +1076,14 @@ class TestEditorFeatures(UiTestCase):
         done = tk.BooleanVar(self.root, False)
 
         def _check(left: int = 200) -> None:
-            if hw._card_widgets[0]["pill"] is not None or not left:
+            if hw._cards.entries[0]["pill"] is not None or not left:
                 done.set(True)
             else:
                 self.root.after(20, _check, left - 1)
 
         _check()
         self.root.wait_variable(done)
-        self.assertEqual(hw._card_widgets[0]["pill"].cget("text"), " 1 ")
+        self.assertEqual(hw._cards.entries[0]["pill"].cget("text"), " 1 ")
         self.root.after(80, lambda: done.set(True))
         self.root.wait_variable(done)
         self.assertIsNone(hw._save_timer)  # 沒有存檔時不持續輪詢
