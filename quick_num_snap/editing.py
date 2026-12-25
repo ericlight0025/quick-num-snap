@@ -13,7 +13,9 @@ from collections import deque
 from dataclasses import dataclass
 import math
 
-from .annotator import AnnotationItem, AnnotationSession, TextStyle, ToolMode
+from .annotator import (
+    DEFAULT_STROKE_COLORS, AnnotationItem, AnnotationSession, TextStyle, ToolMode, normalize_hex_color,
+)
 
 UNDO_LIMIT = 50
 STROKE_TOOLS = ("pen", "highlighter")
@@ -25,6 +27,7 @@ MAX_TYPING_LEN = 24
 MAX_TEXT_LEN = 200
 MIN_SHAPE_SIZE = 4.0
 MIN_CROP_SIZE = 8.0
+ERASE_STEP = 5.0  # 橡皮擦拖曳時每隔幾像素檢查一次，小於最細筆畫的點選範圍，快速拖過也不會漏掉
 
 _NUMPAD = {
     "KP_0": "0", "KP_1": "1", "KP_2": "2", "KP_3": "3", "KP_4": "4",
@@ -37,7 +40,7 @@ _TOOL_KEYS: dict[str, ToolMode] = {
 # 只在編輯視窗啟用的進階工具快捷鍵（擷圖畫面維持精簡）。字母避開既有的 B V P R H M 與 Ctrl 組合鍵。
 EXTRA_TOOL_KEYS: dict[str, ToolMode] = {
     "u": "rect", "o": "ellipse", "a": "arrow", "t": "text", "x": "mosaic", "c": "crop",
-    "n": "snip",
+    "n": "snip", "e": "eraser",
 }
 _ARROWS = {"Left": (-1.0, 0.0), "Right": (1.0, 0.0), "Up": (0.0, -1.0), "Down": (0.0, 1.0)}
 
@@ -84,6 +87,15 @@ class DragState:
 
 
 @dataclass
+class EraseState:
+    """橡皮擦按住期間的狀態。under 是滑鼠底下尚未擦除的圖層，要先離開再碰到才會擦掉。"""
+
+    before: list[dict]
+    last: tuple[float, float]
+    under: list[AnnotationItem]
+
+
+@dataclass
 class NumberInput:
     text: str
     pos: tuple[float, float]  # 圖片座標
@@ -93,7 +105,7 @@ class NumberInput:
 class AnnotationEditor:
     """一張圖片上的標註互動狀態：工具、選取、拖曳、筆畫、數字輸入與復原紀錄。
 
-    stroke、drag、typing 為 None 代表沒有進行中的操作。revision 每次有效修改加一，
+    stroke、drag、erasing、typing 為 None 代表沒有進行中的操作。revision 每次有效修改加一，
     last_change 記錄最後一次修改的種類，呼叫端據此決定是否存檔及顯示的訊息。
     """
 
@@ -106,6 +118,8 @@ class AnnotationEditor:
         extra_tools: bool = False,
     ) -> None:
         self.tool: ToolMode = "badge"
+        # 之後新畫筆畫的顏色。擷圖浮窗固定用預設的紅與黃，只有編輯視窗會更換。
+        self.stroke_colors: dict[str, str] = dict(DEFAULT_STROKE_COLORS)
         self.revision = 0
         self.last_change = ""
         self.tool_keys: dict[str, ToolMode] = {**_TOOL_KEYS, **(EXTRA_TOOL_KEYS if extra_tools else {})}
@@ -120,6 +134,7 @@ class AnnotationEditor:
         self.stroke: StrokeState | None = None
         self.shape: ShapeState | None = None
         self.drag: DragState | None = None
+        self.erasing: EraseState | None = None
         self.typing: NumberInput | None = None
         # 文字工具點在空白處時記下位置，由視窗開輸入框，輸入完呼叫 add_text。
         self.text_request: tuple[float, float] | None = None
@@ -162,6 +177,15 @@ class AnnotationEditor:
             start = self._clamp(x, y)
             self.shape = ShapeState(start, start)
             return
+        if self.tool == "eraser":
+            self.selected = self.hover = None
+            self.erasing = EraseState(self.session.to_list(), (x, y), [])
+            hits = self.session.hits_at(x, y)
+            # 單點只擦最上面那一筆；疊在底下的（例如馬賽克）不會因手抖一起消失。
+            self.erasing.under = [self.session.items[i] for i in hits[1:]]
+            if hits:
+                self.session.remove_at(hits[0])
+            return
         hit = self.session.hit_test(x, y)
         if hit is not None:
             item = self.session.items[hit]
@@ -184,6 +208,8 @@ class AnnotationEditor:
 
     def drag_to(self, x: float, y: float, shift: bool = False) -> bool:
         """滑鼠按住移動。回傳畫面是否需要更新。"""
+        if self.erasing is not None:
+            return self._erase_to(x, y)
         if self.shape is not None:
             self.shape.end = self._constrain(self.shape.start, self._clamp(x, y), shift)
             return True
@@ -208,6 +234,26 @@ class AnnotationEditor:
             self.session.items[self.drag.index].move_to(*self._clamp(x + ox, y + oy))
             return True
         return False
+
+    def _erase_to(self, x: float, y: float) -> bool:
+        """擦掉從上一個位置到這裡途中新碰到的每一筆標註。"""
+        state = self.erasing
+        if state is None:
+            return False
+        (lx, ly), count = state.last, len(self.session.items)
+        steps = max(1, math.ceil(math.hypot(x - lx, y - ly) / ERASE_STEP))
+        for n in range(1, steps + 1):
+            hits = self.session.hits_at(lx + (x - lx) * n / steps, ly + (y - ly) * n / steps)
+            under = []
+            for idx in sorted(hits, reverse=True):  # 由後往前刪，前面的索引不會位移
+                item = self.session.items[idx]
+                if any(item is kept for kept in state.under):
+                    under.append(item)
+                else:
+                    self.session.remove_at(idx)
+            state.under = under
+        state.last = (x, y)
+        return len(self.session.items) != count
 
     def _constrain(self, start: tuple[float, float], end: tuple[float, float], shift: bool) -> tuple[float, float]:
         if not shift:
@@ -285,7 +331,8 @@ class AnnotationEditor:
         if stroke is None or self.tool not in STROKE_TOOLS:
             return
         before = self.session.to_list()
-        if self.session.add_stroke(self.tool, stroke.preview or stroke.points) is not None:
+        if self.session.add_stroke(self.tool, stroke.preview or stroke.points,
+                                   color=self.stroke_colors[self.tool]) is not None:
             self._select_last()
         self._commit(before, self.tool)
 
@@ -293,6 +340,9 @@ class AnnotationEditor:
         drag, self.drag = self.drag, None
         if drag is not None:
             self._commit(drag.before, "move")
+        erasing, self.erasing = self.erasing, None
+        if erasing is not None:  # 按下到放開之間擦掉的全部算一次修改
+            self._commit(erasing.before, "erase")
 
     def finish_gesture(self) -> None:
         """結算所有進行中的操作（數字輸入、拖曳、筆畫）。漏收放開事件時也靠這裡收尾。"""
@@ -315,6 +365,29 @@ class AnnotationEditor:
         self.tool = mode
         self.hover = None
 
+    def color_target(self) -> tuple[str, str] | None:
+        """目前可以換色的對象 (種類, 顏色)：使用畫筆時是之後的筆畫，其他工具則是選取中的筆畫圖層。"""
+        if self.tool in STROKE_TOOLS:
+            return self.tool, self.stroke_colors[self.tool]
+        if self.tool == "badge" and self.selected is not None and self.selected < len(self.session.items):
+            item = self.session.items[self.selected]
+            if item.is_stroke():
+                return item.kind, normalize_hex_color(item.color) or DEFAULT_STROKE_COLORS[item.kind]
+        return None
+
+    def set_color(self, color: str) -> bool:
+        """換色。使用畫筆時只影響之後的筆畫（不算修改）；否則改選取中的筆畫圖層，可復原。回傳圖層是否有修改。"""
+        self.finish_gesture()
+        target = self.color_target()
+        if target is None:
+            return False
+        if self.tool in STROKE_TOOLS:
+            self.stroke_colors[self.tool] = color
+            return False
+        before = self.session.to_list()
+        self.session.items[self.selected].color = color
+        return self._commit(before, "color")
+
     def undo(self) -> None:
         """進行中的操作優先取消；否則還原上一筆有效修改。"""
         if self.stroke is not None or self.shape is not None:
@@ -326,6 +399,10 @@ class AnnotationEditor:
         self.hover = None
         if self.drag is not None:  # 拖曳中按 Ctrl+Z：放回原位，不動到既有紀錄
             before, self.drag = self.drag.before, None
+            self.session.load_list(before)
+            return
+        if self.erasing is not None:  # 擦到一半按 Ctrl+Z：這次擦掉的全部放回來
+            before, self.erasing = self.erasing.before, None
             self.session.load_list(before)
             return
         if self._undo:

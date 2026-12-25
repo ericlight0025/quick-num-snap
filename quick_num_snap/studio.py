@@ -7,7 +7,9 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageTk
 
-from .annotator import VIVID_TEXT_HEX, AnnotationItem, TextStyle, ToolMode, get_item_sprite
+from .annotator import (
+    HIGHLIGHTER_DEFAULT_HEX, PEN_DEFAULT_HEX, VIVID_TEXT_HEX, AnnotationItem, TextStyle, ToolMode, get_item_sprite,
+)
 
 PANEL = "#25252A"
 SURFACE = "#1E1E22"
@@ -52,6 +54,7 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         "crop": [(7, 2, 7, 17, 22, 17), (2, 7, 17, 7, 17, 22)],
         "snip": [(8, 3, 3, 3, 3, 8), (14, 3, 19, 3, 19, 8), (3, 14, 3, 19, 8, 19),
                  (18, 13, 18, 23), (13, 18, 23, 18)],
+        "eraser": [(8, 20, 3, 15, 14, 4, 21, 11, 12, 20, 8, 20), (8, 10, 15, 17), (8, 20, 22, 20)],
     }
     im = Image.new("RGBA", (120, 120))
     draw = ImageDraw.Draw(im)
@@ -100,7 +103,7 @@ def button(parent: tk.Misc, text: str, action: Callable, scale: float, *,
 EXTRA_TOOLS: tuple[tuple[ToolMode, str, str], ...] = (
     ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"), ("arrow", "A", "箭頭"),
     ("text", "T", "文字"), ("mosaic", "X", "馬賽克"), ("crop", "C", "裁切"),
-    ("snip", "N", "擷取成新圖"),
+    ("snip", "N", "擷取成新圖"), ("eraser", "E", "橡皮擦"),
 )
 
 
@@ -117,7 +120,10 @@ def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.
 
 
 def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
-    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切、擷取成新圖），不佔上方工具列寬度。"""
+    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切、擷取成新圖、橡皮擦），不佔上方工具列寬度。
+
+    視窗太矮放不下一欄時自動排成多欄，按鈕不會被擠出畫面。
+    """
     rail = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
     rail.pack(side="left", fill="y")
     buttons = {}
@@ -125,9 +131,108 @@ def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode,
         btn = button(rail, key, lambda m=mode: choose(m), scale, glyph=mode,
                      color="#FF9396" if mode in ("rect", "ellipse", "arrow") else TEXT)
         btn.configure(padx=round(6 * scale), pady=round(3 * scale), anchor="w")
-        btn.pack(side="top", fill="x")
         buttons[mode] = btn
+
+    def arrange(height: int) -> None:
+        tallest = max(btn.winfo_reqheight() for btn in buttons.values())
+        rows = max(1, min(len(buttons), (height - 4) // tallest))  # 4 是工具列上下留白
+        for i, btn in enumerate(buttons.values()):
+            btn.grid(row=i % rows, column=i // rows, sticky="ew")
+
+    arrange(10 ** 6)
+    rail.bind("<Configure>", lambda e: arrange(e.height))
     return buttons
+
+
+# 編輯視窗的畫筆色票：(顏色, 名稱)，第一個是預設色。
+STROKE_PALETTES: dict[str, tuple[tuple[str, str], ...]] = {
+    "pen": ((PEN_DEFAULT_HEX, "紅"), ("#F97316", "橘"), ("#22C55E", "綠"), ("#3B82F6", "藍"),
+            ("#A855F7", "紫"), ("#111827", "黑"), ("#FFFFFF", "白")),
+    "highlighter": ((HIGHLIGHTER_DEFAULT_HEX, "黃"), ("#4ADE80", "綠"), ("#22D3EE", "藍"),
+                    ("#F472B6", "粉紅"), ("#FB923C", "橘"), ("#A78BFA", "紫")),
+}
+
+
+def stroke_name(kind: str, color: str) -> str:
+    if kind == "highlighter":
+        return "螢光筆"
+    return "紅筆" if color == PEN_DEFAULT_HEX else "畫筆"
+
+
+def stroke_tint(kind: str, color: str) -> str:
+    """深色介面上代表筆色的文字顏色：混入白色，黑色等深色才看得清楚。"""
+    if color == PEN_DEFAULT_HEX:
+        return "#FF9396"
+    if color == HIGHLIGHTER_DEFAULT_HEX:
+        return "#F9D86A"
+    rgb = [int(color[i:i + 2], 16) for i in (1, 3, 5)]
+    mix = 0.7 if sum(rgb) < 240 else 0.35
+    return "#" + "".join(f"{round(v + (255 - v) * mix):02X}" for v in rgb)
+
+
+def color_name(kind: str, color: str) -> str:
+    return dict(STROKE_PALETTES[kind]).get(color, color)
+
+
+class ColorSwatches:
+    """一排圓形色票加「自訂」。沒有可換色的對象時整排隱藏，不佔版面。
+
+    按鈕固定重複使用：換色時正在執行某顆色票自己的 command，不能把它銷毀。
+    """
+
+    def __init__(self, parent: tk.Misc, scale: float, choose: Callable[[str], None],
+                 custom: Callable[[], None]) -> None:
+        self.frame = tk.Frame(parent, bg=parent["bg"])
+        self.scale = scale
+        self.colors: list[str] = []
+        self.buttons: list[tk.Button] = []
+        self._shown: tuple[str, str] | None = None
+        for i in range(max(map(len, STROKE_PALETTES.values())) + 1):  # 多一顆給自訂的顏色
+            btn = button(self.frame, "", lambda n=i: choose(self.colors[n]), scale, tone="quiet")
+            btn.configure(compound="none", padx=1, pady=1)
+            self.buttons.append(btn)
+        self.more = button(self.frame, "自訂", custom, scale, tone="quiet", color=MUTED)
+        self.more.configure(padx=round(5 * scale))
+
+    def _dot(self, color: str, selected: bool) -> ImageTk.PhotoImage:
+        im = Image.new("RGBA", (120, 120))
+        draw = ImageDraw.Draw(im)
+        if selected:
+            draw.ellipse((4, 4, 116, 116), outline=TEXT, width=10)
+        draw.ellipse((24, 24, 96, 96), fill=color, outline=MUTED, width=5)
+        size = round(20 * self.scale)
+        return ImageTk.PhotoImage(im.resize((size, size), Image.Resampling.LANCZOS), master=self.frame)
+
+    def show(self, target: tuple[str, str] | None) -> None:
+        """target：(筆的種類, 目前顏色)；None 代表隱藏。"""
+        if target == self._shown:
+            return
+        self._shown = target
+        if target is None:
+            self.colors = []
+            self.frame.pack_forget()
+            return
+        kind, current = target
+        self.colors = [color for color, _name in STROKE_PALETTES[kind]]
+        if current not in self.colors:
+            self.colors.append(current)
+        self.more.pack_forget()
+        for i, btn in enumerate(self.buttons):
+            if i >= len(self.colors):
+                btn.pack_forget()
+                continue
+            btn.art = self._dot(self.colors[i], self.colors[i] == current)
+            btn.configure(image=btn.art)
+            btn.pack(side="left")
+        self.more.pack(side="left")
+        self.frame.pack(side="left", padx=round(4 * self.scale))
+
+
+def set_tool_color(btn: tk.Button, kind: str, color: str) -> None:
+    """工具按鈕的圖示與文字跟著目前筆色。"""
+    tint = stroke_tint(kind, color)
+    btn.art = icon(btn, kind, btn.art.width(), tint)
+    btn.configure(image=btn.art, fg=tint, text=f" {stroke_name(kind, color)}  {'P' if kind == 'pen' else 'H'}")
 
 
 def select_tool(buttons: dict[ToolMode, tk.Button], mode: ToolMode) -> None:
@@ -248,17 +353,19 @@ def draw_layers(canvas: tk.Canvas, edit, origin: tuple[float, float], scale: flo
     return shown
 
 
-def draw_live_stroke(canvas: tk.Canvas, points: list[tuple[float, float]], tool: ToolMode, width: int) -> None:
+def draw_live_stroke(canvas: tk.Canvas, points: list[tuple[float, float]], tool: ToolMode, width: int,
+                     color: str | None = None) -> None:
     """畫出還沒放開滑鼠的筆畫預覽。points 為畫布座標。"""
     canvas.delete("live_stroke")
     if not points:
         return
-    color, stipple = ("#FACC15", "gray50") if tool == "highlighter" else ("#EF4444", "")
+    fill, stipple = ("#FACC15", "gray50") if tool == "highlighter" else ("#EF4444", "")
+    fill = color or fill
     if len(points) == 1:
         (x, y), r = points[0], width / 2.0
-        canvas.create_oval(x - r, y - r, x + r, y + r, fill=color, outline="", stipple=stipple, tags="live_stroke")
+        canvas.create_oval(x - r, y - r, x + r, y + r, fill=fill, outline="", stipple=stipple, tags="live_stroke")
     else:
-        canvas.create_line(*[v for pt in points for v in pt], fill=color, width=width, capstyle=tk.ROUND,
+        canvas.create_line(*[v for pt in points for v in pt], fill=fill, width=width, capstyle=tk.ROUND,
                            joinstyle=tk.ROUND, stipple=stipple, tags="live_stroke")
 
 

@@ -401,6 +401,83 @@ class TestEditorFeatures(UiTestCase):
         self.assertGreater(hw.editor_canvas.winfo_height(), 100)
         self.assertGreater(hw.text_box.winfo_height(), 30)
 
+    def pick(self, color: str) -> None:
+        sw = self.hw._swatches
+        btn = sw.buttons[sw.colors.index(color)]
+        self.assertTrue(btn.winfo_ismapped())
+        btn.event_generate("<Enter>")  # Tk 按鈕要先收到滑鼠移入才會觸發
+        self.click(btn, 5, 5)
+
+    def stroke_colors_on_disk(self) -> list[str | None]:
+        cap = self.hw.captures[self.hw._selected_capture_idx]
+        return [i.color for i in load_capture_layers(cap)[1].items if i.is_stroke()]
+
+    def test_stroke_colors_apply_to_new_strokes_and_are_remembered(self) -> None:
+        saved: list[tuple[str, str]] = []
+        hw = self.open()
+        hw.on_colors_changed = lambda: saved.append((self.cfg.pen_color, self.cfg.highlighter_color))
+        self.assertFalse(hw._swatches.frame.winfo_ismapped())  # 序號模式沒有可換色的對象
+        hw._tool_btns["pen"].invoke()
+        self.drag(self.c, self.at(60, 60), self.at(200, 60))
+        self.pick("#3B82F6")
+        self.assertEqual(self.stroke_colors_on_disk(), ["#EF4444"])  # 剛畫好的那一筆不受影響
+        self.assertIn("畫筆", hw._tool_btns["pen"].cget("text"))
+        self.drag(self.c, self.at(60, 100), self.at(200, 100))
+        hw._tool_btns["highlighter"].invoke()
+        self.root.update()
+        self.pick("#4ADE80")
+        self.drag(self.c, self.at(60, 200), self.at(200, 200))
+        self.assertEqual(self.stroke_colors_on_disk(), ["#EF4444", "#3B82F6", "#4ADE80"])
+        self.assertEqual(saved, [("#3B82F6", "#FFEB3B"), ("#3B82F6", "#4ADE80")])
+        self.assertEqual(self.images[-1].getpixel((130, 100)), (64, 133, 246))  # 輸出圖片真的是藍線
+        r, g, b = self.images[-1].getpixel((130, 200))
+        self.assertTrue(g > r and g > b, (r, g, b))
+        hw._tool_btns["rect"].invoke()
+        self.root.update()
+        self.assertFalse(hw._swatches.frame.winfo_ismapped())
+        hw.win.destroy()
+        again = HistoryWindow(self.root, self.cfg)
+        self.assertEqual(again._edit.stroke_colors, {"pen": "#3B82F6", "highlighter": "#4ADE80"})
+
+    def test_recolor_selected_stroke_custom_color_and_undo(self) -> None:
+        hw = self.open()
+        hw._tool_btns["pen"].invoke()
+        self.drag(self.c, self.at(60, 60), self.at(200, 60))
+        hw._tool_btns["badge"].invoke()
+        self.click(self.c, *self.at(130, 60))
+        self.pick("#22C55E")
+        self.assertEqual(self.stroke_colors_on_disk(), ["#22C55E"])
+        self.assertEqual(self.cfg.pen_color, "#EF4444")  # 只改這一筆，不改之後的筆色
+        self.assertEqual(self.root.focus_get(), self.c)
+        with patch("quick_num_snap.history_window.colorchooser.askcolor", return_value=((18, 52, 86), "#123456")):
+            hw._swatches.more.invoke()
+        self.assertEqual(self.stroke_colors_on_disk(), ["#123456"])
+        self.assertEqual(hw._swatches.colors[-1], "#123456")
+        with patch("quick_num_snap.history_window.colorchooser.askcolor", return_value=(None, None)):
+            hw._swatches.more.invoke()
+        self.assertEqual(self.stroke_colors_on_disk(), ["#123456"])
+        self.key(self.c, "z", "z", state=CTRL)
+        self.assertEqual(self.stroke_colors_on_disk(), ["#EF4444"])
+
+    def test_swatches_fit_in_minimum_window(self) -> None:
+        with patch("quick_num_snap.history_window.monitor_bounds", return_value=(0, 0, 1024, 720)), \
+                patch("quick_num_snap.history_window.get_system_dpi_scale", return_value=1.5):
+            hw = self.open()
+        hw.win.geometry("%dx%d" % hw.win.minsize())
+        hw._edit.stroke_colors["pen"] = "#123456"
+        hw._tool_btns["pen"].invoke()
+        hw.win.update()
+        self.assert_buttons_fit(hw._swatches.frame.master, ["＋", "－", "適應", "改名", "自訂"])
+
+    def test_capture_overlay_keeps_default_colors(self) -> None:
+        self.cfg.pen_color, self.cfg.highlighter_color = "#3B82F6", "#4ADE80"
+        ov = TestOverlayFeatures.open(self)  # type: ignore[arg-type]
+        for tool in ("pen", "highlighter"):
+            ov._tool_btns[tool].invoke()
+            self.drag(ov.canvas, (100, 100), (300, 100))
+        self.assertEqual([i.color for i in ov.session.items], ["#EF4444", "#FFEB3B"])
+        ov._cancel()
+
     def test_layer_list_uses_paint_order_and_survives_undo_and_switch(self) -> None:
         hw = self.open(("甲", "乙"))
         self.click(self.c, *self.at(120, 120))
@@ -830,6 +907,36 @@ class TestEditorFeatures(UiTestCase):
             self.assertAlmostEqual(hw._session.items[0].x, 120, delta=2)
 
 
+    def test_eraser_click_drag_save_and_undo(self) -> None:
+        hw, c = self.open(), self.c
+        self.key(c, "u")
+        self.drag(c, self.at(50, 50), self.at(150, 120))
+        self.key(c, "b")
+        for x in (250, 350):
+            self.click(c, *self.at(x, 100))
+        hw._edit.add_text("說明", 250, 220)
+        hw._apply()
+        self.assertEqual(self.on_disk(), ["rect", "1", "2", "說明"])
+        plain = Image.new("RGB", (500, 300), "white")
+
+        self.key(c, "e")
+        self.assertEqual(hw._edit.tool, "eraser")
+        self.assertEqual(hw._tool_btns["eraser"].cget("bg"), ui.SELECT)
+        x, y = map(int, self.at(250, 220))
+        c.event_generate("<Motion>", x=x, y=y)
+        self.assertEqual((hw._edit.hover, str(c.cget("cursor"))), (3, "X_cursor"))
+        self.click(c, x, y)
+        self.click(c, x, y)  # 連點不會跳出文字輸入框
+        self.assertFalse(hw._text_dialog_open())
+        self.assertEqual(self.on_disk(), ["rect", "1", "2"])
+        copies = len(self.images)
+        self.drag(c, self.at(20, 100), self.at(400, 100))
+        self.assertEqual(self.on_disk(), [])
+        self.assertEqual(len(self.images), copies + 1)  # 一次拖曳只存檔並複製一次
+        self.assertEqual(self.images[-1].tobytes(), plain.tobytes())
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["rect", "1", "2"])
+
     def test_tool_rail_fits_at_minimum_size(self) -> None:
         for dpi in (1.0, 1.5):
             with self.subTest(dpi=dpi), \
@@ -839,7 +946,7 @@ class TestEditorFeatures(UiTestCase):
                 hw.win.geometry("%dx%d" % hw.win.minsize())
                 hw.win.update()
                 bottom = hw.editor_canvas.winfo_rooty() + hw.editor_canvas.winfo_height()
-                for mode in ("rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip"):
+                for mode in ("rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip", "eraser"):
                     btn = hw._tool_btns[mode]
                     self.assertTrue(btn.winfo_ismapped(), mode)
                     self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom + 2, mode)

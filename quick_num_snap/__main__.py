@@ -373,12 +373,20 @@ class QuickNumSnapApp:
             on_quit_app=self._quit_app if self.mode == "tray" else None,
             on_command=self.handle_command,
             on_pin=self.pin_image,
+            on_colors_changed=self.save_stroke_colors,
             on_new_image=self.recognize_saved_image,
         )
         if select_stem:
             self._history_win.focus_and_select(target_stem=select_stem)
         if self.mode == "tray":
             self._history_win.win.protocol("WM_DELETE_WINDOW", self._history_win.win.withdraw)
+
+    def save_stroke_colors(self) -> None:
+        """記住編輯視窗選的畫筆顏色，下次開啟仍沿用。"""
+        try:
+            save_config(self.config, only=("pen_color", "highlighter_color"))
+        except (OSError, ValueError) as exc:
+            logger.warning("畫筆顏色寫入設定檔失敗，只在這次執行有效：%s", exc)
 
     def _quit_app(self) -> None:
         if self._quit_deadline is not None:
