@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from functools import lru_cache
 import math
-from typing import Collection, Literal
+from typing import Literal
 
 from PIL import Image, ImageDraw, ImageFont
 

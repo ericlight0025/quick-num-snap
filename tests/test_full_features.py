@@ -830,6 +830,36 @@ class TestEditorFeatures(UiTestCase):
             self.assertAlmostEqual(hw._session.items[0].x, 120, delta=2)
 
 
+    def test_eraser_click_drag_save_and_undo(self) -> None:
+        hw, c = self.open(), self.c
+        self.key(c, "u")
+        self.drag(c, self.at(50, 50), self.at(150, 120))
+        self.key(c, "b")
+        for x in (250, 350):
+            self.click(c, *self.at(x, 100))
+        hw._edit.add_text("說明", 250, 220)
+        hw._apply()
+        self.assertEqual(self.on_disk(), ["rect", "1", "2", "說明"])
+        plain = Image.new("RGB", (500, 300), "white")
+
+        self.key(c, "e")
+        self.assertEqual(hw._edit.tool, "eraser")
+        self.assertEqual(hw._tool_btns["eraser"].cget("bg"), ui.SELECT)
+        x, y = map(int, self.at(250, 220))
+        c.event_generate("<Motion>", x=x, y=y)
+        self.assertEqual((hw._edit.hover, str(c.cget("cursor"))), (3, "X_cursor"))
+        self.click(c, x, y)
+        self.click(c, x, y)  # 連點不會跳出文字輸入框
+        self.assertFalse(hw._text_dialog_open())
+        self.assertEqual(self.on_disk(), ["rect", "1", "2"])
+        copies = len(self.images)
+        self.drag(c, self.at(20, 100), self.at(400, 100))
+        self.assertEqual(self.on_disk(), [])
+        self.assertEqual(len(self.images), copies + 1)  # 一次拖曳只存檔並複製一次
+        self.assertEqual(self.images[-1].tobytes(), plain.tobytes())
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["rect", "1", "2"])
+
     def test_tool_rail_fits_at_minimum_size(self) -> None:
         for dpi in (1.0, 1.5):
             with self.subTest(dpi=dpi), \
@@ -886,36 +916,6 @@ class TestEditorFeatures(UiTestCase):
         self.assertIsNone(hw._session.crop)
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow"])
-
-    def test_eraser_click_drag_save_and_undo(self) -> None:
-        hw, c = self.open(), self.c
-        self.key(c, "u")
-        self.drag(c, self.at(50, 50), self.at(150, 120))
-        self.key(c, "b")
-        for x in (250, 350):
-            self.click(c, *self.at(x, 100))
-        hw._edit.add_text("說明", 250, 220)
-        hw._apply()
-        self.assertEqual(self.on_disk(), ["rect", "1", "2", "說明"])
-        plain = Image.new("RGB", (500, 300), "white")
-
-        self.key(c, "e")
-        self.assertEqual(hw._edit.tool, "eraser")
-        self.assertEqual(hw._tool_btns["eraser"].cget("bg"), ui.SELECT)
-        x, y = map(int, self.at(250, 220))
-        c.event_generate("<Motion>", x=x, y=y)
-        self.assertEqual((hw._edit.hover, str(c.cget("cursor"))), (3, "X_cursor"))
-        self.click(c, x, y)
-        self.click(c, x, y)  # 連點不會跳出文字輸入框
-        self.assertFalse(hw._text_dialog_open())
-        self.assertEqual(self.on_disk(), ["rect", "1", "2"])
-        copies = len(self.images)
-        self.drag(c, self.at(20, 100), self.at(400, 100))
-        self.assertEqual(self.on_disk(), [])
-        self.assertEqual(len(self.images), copies + 1)  # 一次拖曳只存檔並複製一次
-        self.assertEqual(self.images[-1].tobytes(), plain.tobytes())
-        self.key(c, "z", state=CTRL)
-        self.assertEqual(self.on_disk(), ["rect", "1", "2"])
 
     def test_snip_saves_region_as_new_capture_and_keeps_original(self) -> None:
         hw, c = self.open(), self.c
