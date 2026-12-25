@@ -51,6 +51,7 @@ _SAVED_MESSAGES = {
     "move": "已移動圖層並更新剪貼簿",
     "nudge": "已微調圖層位置並同步剪貼簿",
     "resize": "已調整圖層大小並同步剪貼簿",
+    "erase": "已擦除標註並同步剪貼簿",
     "delete": "已刪除標號並同步剪貼簿",
     "clear": "已清空所有標號圖層",
     "color": "已更換筆畫顏色並同步剪貼簿",
@@ -69,6 +70,7 @@ _TOOL_HINTS = {
     "mosaic": "馬賽克：拖曳蓋住要遮的個資",
     "crop": "裁切：拖曳選出要保留的範圍，單點一下取消裁切，Ctrl+Z 可復原",
     "snip": "擷取成新圖：在圖片上拖曳框選，放開後另存成新的一張，原圖不變",
+    "eraser": "橡皮擦：點一下或拖過標註，整筆擦掉，Ctrl+Z 可復原",
 }
 
 
@@ -1172,7 +1174,8 @@ class HistoryWindow:
                 self.editor_canvas.configure(cursor="pencil" if self._edit.tool == "pen" else "tcross")
             else:
                 hit = self._session.hit_test(ix, iy)
-                self.editor_canvas.configure(cursor="fleur" if hit is not None else "tcross")
+                over = "X_cursor" if self._edit.tool == "eraser" else "fleur"
+                self.editor_canvas.configure(cursor=over if hit is not None else "tcross")
         else:
             hit = None
             self.editor_canvas.configure(cursor="arrow")
@@ -1203,12 +1206,12 @@ class HistoryWindow:
             self._prompt_text("新增文字方塊", "", lambda text, at=request: self._edit.add_text(text, *at))
 
     def _on_canvas_double_click(self, event: tk.Event) -> None:
-        """雙擊文字方塊修改內容（任何工具皆可）。
+        """雙擊文字方塊修改內容（橡皮擦以外的工具皆可）。
 
         Tk 的雙擊會取代第二次按下的事件，所以先照一般按下處理，行為和單擊相同。
         """
         self._on_canvas_left_down(event)
-        if self._base_img is None or self._space_pan_held or self._text_dialog_open():
+        if self._base_img is None or self._space_pan_held or self._text_dialog_open() or self._edit.tool == "eraser":
             return
         hit = self._session.hit_test(*self._canvas_to_image_coords(event.x, event.y))
         if hit is None or self._session.items[hit].kind != "text":
