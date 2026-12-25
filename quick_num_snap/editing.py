@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 import math
 
-from .annotator import AnnotationItem, AnnotationSession, ToolMode
+from .annotator import DEFAULT_STROKE_COLORS, AnnotationItem, AnnotationSession, ToolMode, normalize_hex_color
 
 UNDO_LIMIT = 50
 STROKE_TOOLS = ("pen", "highlighter")
@@ -106,6 +106,8 @@ class AnnotationEditor:
         extra_tools: bool = False,
     ) -> None:
         self.tool: ToolMode = "badge"
+        # 之後新畫筆畫的顏色。擷圖浮窗固定用預設的紅與黃，只有編輯視窗會更換。
+        self.stroke_colors: dict[str, str] = dict(DEFAULT_STROKE_COLORS)
         self.revision = 0
         self.last_change = ""
         self.tool_keys: dict[str, ToolMode] = {**_TOOL_KEYS, **(EXTRA_TOOL_KEYS if extra_tools else {})}
@@ -284,7 +286,8 @@ class AnnotationEditor:
         if stroke is None or self.tool not in STROKE_TOOLS:
             return
         before = self.session.to_list()
-        if self.session.add_stroke(self.tool, stroke.preview or stroke.points) is not None:
+        if self.session.add_stroke(self.tool, stroke.preview or stroke.points,
+                                   color=self.stroke_colors[self.tool]) is not None:
             self._select_last()
         self._commit(before, self.tool)
 
@@ -313,6 +316,29 @@ class AnnotationEditor:
         self.text_request = self.snip_request = None
         self.tool = mode
         self.hover = None
+
+    def color_target(self) -> tuple[str, str] | None:
+        """目前可以換色的對象 (種類, 顏色)：使用畫筆時是之後的筆畫，其他工具則是選取中的筆畫圖層。"""
+        if self.tool in STROKE_TOOLS:
+            return self.tool, self.stroke_colors[self.tool]
+        if self.tool == "badge" and self.selected is not None and self.selected < len(self.session.items):
+            item = self.session.items[self.selected]
+            if item.is_stroke():
+                return item.kind, normalize_hex_color(item.color) or DEFAULT_STROKE_COLORS[item.kind]
+        return None
+
+    def set_color(self, color: str) -> bool:
+        """換色。使用畫筆時只影響之後的筆畫（不算修改）；否則改選取中的筆畫圖層，可復原。回傳圖層是否有修改。"""
+        self.finish_gesture()
+        target = self.color_target()
+        if target is None:
+            return False
+        if self.tool in STROKE_TOOLS:
+            self.stroke_colors[self.tool] = color
+            return False
+        before = self.session.to_list()
+        self.session.items[self.selected].color = color
+        return self._commit(before, "color")
 
     def undo(self) -> None:
         """進行中的操作優先取消；否則還原上一筆有效修改。"""

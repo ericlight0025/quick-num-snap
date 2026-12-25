@@ -5,14 +5,15 @@ import math
 import os
 from pathlib import Path
 import tkinter as tk
+from tkinter import colorchooser
 from typing import Callable
 
 from PIL import Image, ImageTk
 
 from . import __version__, studio as ui
-from .annotator import AnnotationSession, ToolMode, stroke_width_for
+from .annotator import DEFAULT_STROKE_COLORS, AnnotationSession, ToolMode, normalize_hex_color, stroke_width_for
 from .config import AppConfig
-from .editing import DRAW_TOOLS, AnnotationEditor, key_modifiers
+from .editing import DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .logging_utils import get_logger
 from .pin_window import PinWindow
 from .storage import (
@@ -39,7 +40,7 @@ logger = get_logger("editor")
 _SAVED_MESSAGES = {
     "badge": "已新增序號並複製圖片",
     "number": "已標上數字並同步剪貼簿",
-    "pen": "已新增紅筆標記並同步剪貼簿",
+    "pen": "已新增畫筆標記並同步剪貼簿",
     "highlighter": "已新增螢光筆標記並同步剪貼簿",
     "rect": "已新增矩形框並同步剪貼簿",
     "ellipse": "已新增圓形框並同步剪貼簿",
@@ -52,14 +53,15 @@ _SAVED_MESSAGES = {
     "resize": "已調整圖層大小並同步剪貼簿",
     "delete": "已刪除標號並同步剪貼簿",
     "clear": "已清空所有標號圖層",
+    "color": "已更換筆畫顏色並同步剪貼簿",
     "undo": "已復原圖層變更",
 }
 
 # 切換工具時在狀態列顯示的操作說明
 _TOOL_HINTS = {
     "badge": "序號：點空白處依序標號，按住圖層可拖曳移動",
-    "pen": "紅筆：拖曳畫線，按住 Shift 畫直線",
-    "highlighter": "螢光筆：拖曳標記，按住 Shift 畫直線",
+    "pen": "畫筆：拖曳畫線，按住 Shift 畫直線，圖片下方可換顏色",
+    "highlighter": "螢光筆：拖曳標記，按住 Shift 畫直線，圖片下方可換顏色",
     "rect": "矩形框：拖曳框出重點，按住 Shift 畫正方形",
     "ellipse": "圓形框：拖曳圈出重點，按住 Shift 畫正圓",
     "arrow": "箭頭：從起點拖到目標，按住 Shift 鎖定 45 度",
@@ -84,6 +86,7 @@ class HistoryWindow:
         on_quit_app: Callable[[], None] | None = None,
         on_command: Callable[[str], None] | None = None,
         on_pin: Callable[[Image.Image, str], object] | None = None,
+        on_colors_changed: Callable[[], None] | None = None,
         on_new_image: Callable[[SavedCapture, Image.Image], None] | None = None,
     ) -> None:
         self.root = root
@@ -92,6 +95,7 @@ class HistoryWindow:
         self.on_quit_app = on_quit_app
         self.on_command = on_command  # 其他擷圖方式：capture_window / capture_screen / capture_repeat / capture_delay:秒
         self.on_pin = on_pin
+        self.on_colors_changed = on_colors_changed  # 畫筆顏色已更新到 config，由主程式寫入設定檔
         self.on_new_image = on_new_image  # 從圖片擷取出新的一張後，由主程式辨識文字
         self.pins: list[PinWindow] = []  # 沒有主程式代管時（單獨開編輯器）自己保存
         self._dpi_scale = self.ui_scale = get_system_dpi_scale()
@@ -103,6 +107,7 @@ class HistoryWindow:
         self._default_scale = round(config.default_scale * max(1.0, self._dpi_scale * 0.85), 2)
         # 選取、拖曳、筆畫、數字輸入與復原紀錄，和擷圖浮窗共用同一套邏輯。
         self._edit = AnnotationEditor(AnnotationSession(self._default_scale, config.badge_color), extra_tools=True)
+        self._edit.stroke_colors = config.stroke_colors()
         self._saved_revision = self._edit.revision
 
         # 圖片縮放與平移狀態
@@ -337,8 +342,12 @@ class HistoryWindow:
         ui.button(zoom, "－", lambda: self._step_zoom(-1), s, tone="quiet").pack(side="right")
         ui.button(zoom, "改名  F2", self._prompt_rename, s, tone="quiet").pack(side="left")
         self._dimensions = tk.StringVar()
-        tk.Label(zoom, textvariable=self._dimensions, bg=ui.SURFACE, fg=ui.MUTED,
-                 font=ui.font(s, 12)).pack(side="left", padx=gap)
+        self._swatches = ui.ColorSwatches(zoom, s, self._choose_color, self._choose_custom_color)
+        self._dimensions_lbl = tk.Label(zoom, textvariable=self._dimensions, bg=ui.SURFACE, fg=ui.MUTED,
+                                        font=ui.font(s, 12))
+        self._dimensions_lbl.pack(side="left", padx=gap)
+        for kind, color in self._edit.stroke_colors.items():
+            ui.set_tool_color(self._tool_btns[kind], kind, color)
         self._tool_btns.update(ui.tool_rail(img_card, s, self._set_tool_mode))
         self._refresh_tool_button_styles()
         tk.Frame(img_card, bg=ui.LINE, width=1).pack(side="left", fill="y")
@@ -383,21 +392,25 @@ class HistoryWindow:
     def _sync_layers(self) -> None:
         # 清單從最上層開始，螢光筆固定墊底；滑鼠移動時不重建相同的清單。
         items = self._session.items
-        rows = tuple((it.kind, it.text) for it in items)
+        rows = tuple((it.kind, it.text, it.color) for it in items)
         box = self._layer_list
         if rows != self._layer_rows:
             self._layer_rows = rows
             self._layer_indices = self._session.ordered_indices_for_render()[::-1]
             self._layer_count.set(f"圖層   {len(rows)}")
             box.delete(0, "end")
-            names = {"pen": "紅筆", "highlighter": "螢光筆", "number": "數字", "badge": "序號",
+            names = {"number": "數字", "badge": "序號",
                      "rect": "矩形", "ellipse": "圓形", "arrow": "箭頭", "text": "文字", "mosaic": "馬賽克"}
-            colors = {"pen": "#FF9396", "highlighter": "#F9D86A", "rect": "#FF9396", "ellipse": "#FF9396",
+            colors = {"rect": "#FF9396", "ellipse": "#FF9396",
                       "arrow": "#FF9396"}
             for i in self._layer_indices:
-                kind, text = rows[i]
-                box.insert("end", f"  {i + 1:02}     {names.get(kind, kind)}    {text}")
-                box.itemconfigure("end", fg=colors.get(kind, ui.TEXT))
+                kind, text, color = rows[i]
+                name, fg = names.get(kind, kind), colors.get(kind, ui.TEXT)
+                if kind in STROKE_TOOLS:
+                    color = normalize_hex_color(color) or DEFAULT_STROKE_COLORS[kind]
+                    name, fg = ui.stroke_name(kind, color), ui.stroke_tint(kind, color)
+                box.insert("end", f"  {i + 1:02}     {name}    {text}")
+                box.itemconfigure("end", fg=fg)
             if not rows:
                 box.insert("end", "  尚無標註")
                 box.itemconfigure(0, fg=ui.MUTED)
@@ -408,6 +421,7 @@ class HistoryWindow:
             if selected:
                 box.selection_set(selected[0])
                 box.see(selected[0])
+        self._swatches.show(self._edit.color_target())
 
     def _select_layer(self, _event: tk.Event) -> None:
         selected = self._layer_list.curselection()
@@ -1062,6 +1076,29 @@ class HistoryWindow:
     def _refresh_tool_button_styles(self) -> None:
         ui.select_tool(self._tool_btns, self._edit.tool)
 
+    def _choose_color(self, color: str) -> None:
+        """使用畫筆時換之後的筆色並記住；選取既有筆畫時只改那一筆。"""
+        self._edit.set_color(color)
+        kind = self._edit.tool
+        if kind in STROKE_TOOLS:
+            ui.set_tool_color(self._tool_btns[kind], kind, color)
+            setattr(self.config, f"{kind}_color", color)
+            if self.on_colors_changed is not None:
+                self.on_colors_changed()
+            self._flash_status(f"{ui.stroke_name(kind, color)}顏色：{ui.color_name(kind, color)}")
+        self._apply()
+        self.editor_canvas.focus_set()
+
+    def _choose_custom_color(self) -> None:
+        target = self._edit.color_target()
+        if target is None:
+            return
+        _rgb, picked = colorchooser.askcolor(color=target[1], parent=self.win, title="自訂畫筆顏色")
+        color = normalize_hex_color(picked)
+        if color is not None:
+            self._choose_color(color)
+        self.editor_canvas.focus_set()
+
     def _invalidate_thumb_cache_for(self, png_path: Path) -> None:
         p_str = str(png_path)
         stale_keys = [k for k in self._thumb_cache if k[0] == p_str]
@@ -1113,7 +1150,8 @@ class HistoryWindow:
             return
         width = max(2, int(round(stroke_width_for(self._edit.tool, self._session.current_scale) * s)))
         pts = [(self._off_x + x * s, self._off_y + y * s) for x, y in stroke.preview]
-        ui.draw_live_stroke(self.editor_canvas, pts, self._edit.tool, width)
+        ui.draw_live_stroke(self.editor_canvas, pts, self._edit.tool, width,
+                            self._edit.stroke_colors.get(self._edit.tool))
 
     def _on_canvas_motion(self, event: tk.Event) -> None:
         self._mouse_canvas_pos = (event.x, event.y)
