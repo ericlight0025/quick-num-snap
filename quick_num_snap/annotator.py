@@ -9,7 +9,7 @@ from typing import Literal
 
 from PIL import Image, ImageDraw, ImageFont
 
-from .tool_defs import RED, TOOL_BY_MODE, YELLOW, ToolMode, modes_with_shape
+from .tool_defs import RED, TOOL_BY_MODE, YELLOW, modes_with_shape
 
 
 AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic",

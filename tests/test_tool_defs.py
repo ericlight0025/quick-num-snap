@@ -14,9 +14,9 @@ from quick_num_snap.annotator import KNOWN_KINDS, AnnotationKind, AnnotationSess
 from quick_num_snap.tool_defs import BASIC_TOOLS, EXTRA_TOOLS, TOOL_BY_MODE, TOOLS, ToolMode
 
 try:
-    from tests.test_full_features import UiTestCase
+    from tests.ui_support import UiTestCase
 except ImportError:  # 直接執行 python tests/test_tool_defs.py
-    from test_full_features import UiTestCase
+    from ui_support import UiTestCase
 
 
 class TestToolDefinitions(unittest.TestCase):
