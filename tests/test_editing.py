@@ -359,7 +359,7 @@ class TestAnnotationTools(unittest.TestCase):
 
     def test_overlay_editor_keeps_only_basic_tool_keys(self) -> None:
         basic = new_editor()
-        for key in ("u", "o", "a", "t", "x", "c"):
+        for key in ("u", "o", "a", "t", "x", "c", "n"):
             self.assertEqual(basic.handle_key(key, key, 0, (0, 0), (0, 0), (0, 0)), "")
         self.assertEqual(basic.tool, "badge")
         full = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
@@ -369,7 +369,7 @@ class TestAnnotationTools(unittest.TestCase):
         # 既有快捷鍵沒有被新工具搶走
         self.assertFalse(set(EXTRA_TOOL_KEYS) & set("bvprhm"))
         full.handle_key("c", "c", CTRL, (0, 0), (0, 0), (0, 0))
-        self.assertEqual(full.tool, "crop")
+        self.assertEqual(full.tool, "snip")
 
     def test_shapes_create_move_hit_resize_and_undo(self) -> None:
         ed = new_editor()
@@ -483,6 +483,19 @@ class TestAnnotationTools(unittest.TestCase):
         # 沒有底圖時（例如點選判定）也不會出錯
         ed.session.base_image = None
         self.assertEqual(ed.session.hit_test(50, 30), 0)
+
+    def test_snip_only_requests_a_region(self) -> None:
+        ed = AnnotationEditor(AnnotationSession(), 600, 300, extra_tools=True)
+        ed.set_tool("snip")
+        self.drag(ed, (400, 250), (100, 50))
+        self.assertEqual(ed.snip_request, (100, 50, 400, 250))
+        self.assertEqual((ed.revision, ed.undo_count, ed.session.to_list()), (0, 0, []))
+        self.drag(ed, (100, 50), (103, 52))  # 單點一下不擷取
+        self.assertIsNone(ed.snip_request)
+        ed.press(10, 10)
+        ed.drag_to(200, 200)
+        ed.finish_gesture()  # 拖到一半切換圖片：放棄
+        self.assertIsNone(ed.snip_request)
 
     def test_crop_is_undoable_and_kept_out_of_layers(self) -> None:
         base = Image.new("RGB", (600, 300), "white")

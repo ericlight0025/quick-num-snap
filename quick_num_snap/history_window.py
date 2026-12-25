@@ -20,6 +20,7 @@ from .storage import (
     list_recent_captures,
     load_capture_layers,
     rename_capture,
+    save_capture_pair,
     save_updated_capture_layers,
     update_capture_text,
 )
@@ -65,6 +66,7 @@ _TOOL_HINTS = {
     "text": "文字：點空白處輸入說明文字（可打中文），雙擊文字可修改",
     "mosaic": "馬賽克：拖曳蓋住要遮的個資",
     "crop": "裁切：拖曳選出要保留的範圍，單點一下取消裁切，Ctrl+Z 可復原",
+    "snip": "擷取成新圖：在圖片上拖曳框選，放開後另存成新的一張，原圖不變",
 }
 
 
@@ -82,6 +84,7 @@ class HistoryWindow:
         on_quit_app: Callable[[], None] | None = None,
         on_command: Callable[[str], None] | None = None,
         on_pin: Callable[[Image.Image, str], object] | None = None,
+        on_new_image: Callable[[SavedCapture, Image.Image], None] | None = None,
     ) -> None:
         self.root = root
         self.config = config
@@ -89,6 +92,7 @@ class HistoryWindow:
         self.on_quit_app = on_quit_app
         self.on_command = on_command  # 其他擷圖方式：capture_window / capture_screen / capture_repeat / capture_delay:秒
         self.on_pin = on_pin
+        self.on_new_image = on_new_image  # 從圖片擷取出新的一張後，由主程式辨識文字
         self.pins: list[PinWindow] = []  # 沒有主程式代管時（單獨開編輯器）自己保存
         self._dpi_scale = self.ui_scale = get_system_dpi_scale()
 
@@ -245,7 +249,7 @@ class HistoryWindow:
         self._status_lbl = tk.Label(footer, textvariable=self._status_var, bg=ui.SURFACE,
                                     font=ui.font(s, 12), anchor="w")
         self._status_lbl.pack(side="left")
-        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   U 框 O 圓 A 箭頭 T 文字 X 馬賽克 C 裁切   ·   滾輪縮放   ·   Ctrl+Z 復原",
+        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   U 框 O 圓 A 箭頭 T 文字 X 馬賽克 C 裁切 N 擷取成新圖   ·   滾輪縮放   ·   Ctrl+Z 復原",
                  bg=ui.SURFACE, fg=ui.MUTED, anchor="w", font=ui.font(s, 11))
         self._shortcuts.pack(side="left", fill="x", expand=True, padx=gap)
         tk.Frame(self.win, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
@@ -1254,6 +1258,35 @@ class HistoryWindow:
         # 存檔與否只看放開時圖層是否真的和按下時不同，不受縮放倍率或移動速度影響。
         self._edit.release()
         self._apply()
+        region, self._edit.snip_request = self._edit.snip_request, None
+        if region is not None:
+            self._snip_to_new_capture(region)
+
+    def _snip_to_new_capture(self, region: tuple[int, int, int, int]) -> None:
+        """把目前圖片的框選範圍（含標註）另存成新的一張並切換過去；原圖與它的圖層都不變。"""
+        if self._base_img is None:
+            return
+        image = self._session.render_region(self._base_img, region)
+        if image is None:
+            self._flash_status("框選範圍在裁切範圍外，沒有擷取", is_error=True)
+            return
+        try:
+            saved = save_capture_pair(image, "", self.config.resolved_temp_dir(), max_items=self.config.max_temp_items)
+        except OSError as exc:
+            logger.exception("擷取成新圖存檔失敗")
+            self._flash_status(f"新圖未能存檔：{exc}", is_error=True)
+            return
+        copied = copy_image_to_clipboard(image)
+        self._edit.set_tool("badge")  # 換到新圖後直接標註，避免又從新圖再擷取一次
+        self._refresh_tool_button_styles()
+        self.refresh_list(select_stem=saved.stem)
+        if self.on_new_image:
+            self.on_new_image(saved, image)
+        if copied:
+            self._flash_status(f"已擷取成新圖並複製（{image.width}×{image.height}），原圖保留在左側清單")
+        else:
+            logger.warning("擷取成新圖後寫入剪貼簿失敗 (%s)", saved.stem)
+            self._flash_status("新圖已存檔，但剪貼簿忙碌未同步（請點「複製圖片」重試）", is_error=True)
 
     def _on_canvas_right_down(self, event: tk.Event) -> None:
         self.editor_canvas.focus_set()
