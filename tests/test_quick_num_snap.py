@@ -396,6 +396,7 @@ class TestPenToolsInteraction(unittest.TestCase):
                     for mode in ("pen", "highlighter"):
                         hw._tool_btns[mode].invoke()
                         self._drag(canvas, (cx - 50, cy), (cx + 50, cy + 10))
+                    hw._saver.wait()
                     _, reloaded = load_capture_layers(hw.captures[0])
                     self.assertEqual([it.kind for it in reloaded.items], ["pen", "highlighter"])
                     hw.win.destroy()
