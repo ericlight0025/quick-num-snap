@@ -52,6 +52,7 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         "crop": [(7, 2, 7, 17, 22, 17), (2, 7, 17, 7, 17, 22)],
         "snip": [(8, 3, 3, 3, 3, 8), (14, 3, 19, 3, 19, 8), (3, 14, 3, 19, 8, 19),
                  (18, 13, 18, 23), (13, 18, 23, 18)],
+        "eraser": [(8, 20, 3, 15, 14, 4, 21, 11, 12, 20, 8, 20), (8, 10, 15, 17), (8, 20, 22, 20)],
     }
     im = Image.new("RGBA", (120, 120))
     draw = ImageDraw.Draw(im)
@@ -100,7 +101,7 @@ def button(parent: tk.Misc, text: str, action: Callable, scale: float, *,
 EXTRA_TOOLS: tuple[tuple[ToolMode, str, str], ...] = (
     ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"), ("arrow", "A", "箭頭"),
     ("text", "T", "文字"), ("mosaic", "X", "馬賽克"), ("crop", "C", "裁切"),
-    ("snip", "N", "擷取成新圖"),
+    ("snip", "N", "擷取成新圖"), ("eraser", "E", "橡皮擦"),
 )
 
 
@@ -117,7 +118,10 @@ def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.
 
 
 def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
-    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切、擷取成新圖），不佔上方工具列寬度。"""
+    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切、擷取成新圖、橡皮擦），不佔上方工具列寬度。
+
+    視窗太矮放不下一欄時自動排成多欄，按鈕不會被擠出畫面。
+    """
     rail = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
     rail.pack(side="left", fill="y")
     buttons = {}
@@ -125,8 +129,16 @@ def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode,
         btn = button(rail, key, lambda m=mode: choose(m), scale, glyph=mode,
                      color="#FF9396" if mode in ("rect", "ellipse", "arrow") else TEXT)
         btn.configure(padx=round(6 * scale), pady=round(3 * scale), anchor="w")
-        btn.pack(side="top", fill="x")
         buttons[mode] = btn
+
+    def arrange(height: int) -> None:
+        tallest = max(btn.winfo_reqheight() for btn in buttons.values())
+        rows = max(1, min(len(buttons), (height - 4) // tallest))  # 4 是工具列上下留白
+        for i, btn in enumerate(buttons.values()):
+            btn.grid(row=i % rows, column=i // rows, sticky="ew")
+
+    arrange(10 ** 6)
+    rail.bind("<Configure>", lambda e: arrange(e.height))
     return buttons
 
 

@@ -3,13 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import math
-from typing import Literal
+from typing import Collection, Literal
 
 from PIL import Image, ImageDraw, ImageFont
 
 
 AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic"]
-ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip"]
+ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip", "eraser"]
 
 # 以兩個端點（起點、終點）記錄的圖形圖層；與筆畫一樣存在 points，移動時整組平移。
 SHAPE_KINDS = ("rect", "ellipse", "arrow", "mosaic")
@@ -599,9 +599,18 @@ class AnnotationSession:
         y0, y1 = sorted((int(round(max(0.0, min(max_h, y0)))), int(round(max(0.0, min(max_h, y1))))))
         self.crop = (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
 
-    def hit_test(self, x: float, y: float) -> int | None:
+    def hits_at(self, x: float, y: float) -> list[int]:
+        """該點上的所有圖層，由最上層排到最下層。"""
+        hits: list[int] = []
+        while (idx := self.hit_test(x, y, skip=hits)) is not None:
+            hits.append(idx)
+        return hits
+
+    def hit_test(self, x: float, y: float, skip: Collection[int] = ()) -> int | None:
         """由最上層往下層檢查滑鼠是否點在既有圖層上（筆畫採精準線段距離判定，不誤判中空圓圈內部）。"""
         for idx in reversed(self.ordered_indices_for_render()):
+            if idx in skip:
+                continue
             item = self.items[idx]
             if item.kind in ("rect", "ellipse", "arrow"):
                 pts = item.points or [(item.x, item.y)]
