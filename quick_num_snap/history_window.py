@@ -44,7 +44,10 @@ _SAVED_MESSAGES = {
     "highlighter": "已新增螢光筆標記並同步剪貼簿",
     "rect": "已新增矩形框並同步剪貼簿",
     "ellipse": "已新增圓形框並同步剪貼簿",
+    "solid": "已新增實心方框並同步剪貼簿",
+    "hlrect": "已新增醒目提示方框並同步剪貼簿",
     "arrow": "已新增箭頭並同步剪貼簿",
+    "line": "已新增線條並同步剪貼簿",
     "text": "已更新文字方塊並同步剪貼簿",
     "mosaic": "已加上馬賽克並同步剪貼簿",
     "crop": "已更新裁切範圍並同步剪貼簿",
@@ -64,7 +67,10 @@ _TOOL_HINTS = {
     "highlighter": "螢光筆：拖曳標記，按住 Shift 畫直線，圖片下方可換顏色",
     "rect": "矩形框：拖曳框出重點，按住 Shift 畫正方形",
     "ellipse": "圓形框：拖曳圈出重點，按住 Shift 畫正圓",
+    "solid": "實心方框：拖曳蓋上不透明黑色方塊，按住 Shift 畫正方形",
+    "hlrect": "醒目提示方框：拖曳蓋上半透明黃色，底下的字仍看得到，按住 Shift 畫正方形",
     "arrow": "箭頭：從起點拖到目標，按住 Shift 鎖定 45 度",
+    "line": "線條：拖曳畫直線，按住 Shift 鎖定 45 度",
     "text": "文字：點空白處輸入說明文字（可打中文），雙擊文字可修改",
     "mosaic": "馬賽克：拖曳蓋住要遮的個資",
     "crop": "裁切：拖曳選出要保留的範圍，單點一下取消裁切，Ctrl+Z 可復原",
@@ -254,7 +260,7 @@ class HistoryWindow:
         self._status_lbl = tk.Label(footer, textvariable=self._status_var, bg=ui.SURFACE,
                                     font=ui.font(s, 12), anchor="w")
         self._status_lbl.pack(side="left")
-        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   U 框 O 圓 A 箭頭 T 文字 X 馬賽克 C 裁切 N 擷取成新圖   ·   滾輪縮放   ·   Ctrl+Z 復原",
+        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   U 框 O 圓 F 實心 Y 醒目 A 箭頭 L 線條 T 文字 X 馬賽克 C 裁切 N 擷取成新圖   ·   滾輪縮放   ·   Ctrl+Z 復原",
                  bg=ui.SURFACE, fg=ui.MUTED, anchor="w", font=ui.font(s, 11))
         self._shortcuts.pack(side="left", fill="x", expand=True, padx=gap)
         tk.Frame(self.win, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
@@ -400,9 +406,10 @@ class HistoryWindow:
             self._layer_count.set(f"圖層   {len(rows)}")
             box.delete(0, "end")
             names = {"number": "數字", "badge": "序號",
-                     "rect": "矩形", "ellipse": "圓形", "arrow": "箭頭", "text": "文字", "mosaic": "馬賽克"}
+                     "rect": "矩形", "ellipse": "圓形", "solid": "實心方框",
+                     "hlrect": "醒目提示", "arrow": "箭頭", "line": "線條", "text": "文字", "mosaic": "馬賽克"}
             colors = {"rect": "#FF9396", "ellipse": "#FF9396",
-                      "arrow": "#FF9396"}
+                      "arrow": "#FF9396", "line": "#FF9396", "hlrect": "#F9D86A"}
             for i in self._layer_indices:
                 kind, text, color = rows[i]
                 name, fg = names.get(kind, kind), colors.get(kind, ui.TEXT)

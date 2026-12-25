@@ -916,7 +916,7 @@ class TestEditorFeatures(UiTestCase):
                 hw.win.geometry("%dx%d" % hw.win.minsize())
                 hw.win.update()
                 bottom = hw.editor_canvas.winfo_rooty() + hw.editor_canvas.winfo_height()
-                for mode in ("rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip"):
+                for mode, _key, _name in ui.EXTRA_TOOLS:
                     btn = hw._tool_btns[mode]
                     self.assertTrue(btn.winfo_ismapped(), mode)
                     self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom + 2, mode)
@@ -963,6 +963,17 @@ class TestEditorFeatures(UiTestCase):
         self.assertIsNone(hw._session.crop)
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow"])
+
+    def test_filled_boxes_and_line_save_from_editor(self) -> None:
+        hw, c = self.open(), self.c
+        for key, a, b in (("f", (50, 50), (150, 120)), ("y", (200, 50), (300, 120)), ("l", (50, 200), (200, 160))):
+            self.key(c, key)
+            self.drag(c, self.at(*a), self.at(*b))
+        self.assertEqual(self.on_disk(), ["solid", "hlrect", "line"])
+        self.assertEqual(self.images[-1].getpixel((100, 85)), (0, 0, 0))
+        self.assertIn("醒目提示", hw._layer_list.get("end"))
+        self.key(c, "z", state=CTRL)
+        self.assertEqual(self.on_disk(), ["solid", "hlrect"])
 
     def test_snip_saves_region_as_new_capture_and_keeps_original(self) -> None:
         hw, c = self.open(), self.c

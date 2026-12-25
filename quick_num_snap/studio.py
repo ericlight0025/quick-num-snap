@@ -47,6 +47,9 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         "rect": [(3, 5, 21, 5, 21, 19, 3, 19, 3, 5)],
         "ellipse": [],
         "arrow": [(4, 20, 19, 5), (10, 5, 19, 5, 19, 14)],
+        "solid": [],
+        "hlrect": [],
+        "line": [(4, 20, 20, 4)],
         "text": [(5, 6, 5, 4, 19, 4, 19, 6), (12, 4, 12, 20), (9, 20, 15, 20)],
         "mosaic": [],
         "crop": [(7, 2, 7, 17, 22, 17), (2, 7, 17, 7, 17, 22)],
@@ -59,6 +62,8 @@ def icon(parent: tk.Misc, name: str, size: int, color: str = TEXT) -> ImageTk.Ph
         draw.ellipse((11, 11, 109, 109), outline=color, width=10)
     if name == "ellipse":
         draw.ellipse((11, 21, 109, 99), outline=color, width=10)
+    if name in ("solid", "hlrect"):
+        draw.rectangle((11, 24, 109, 96), fill=color)
     if name == "mosaic":
         for i in range(3):
             for j in range(3):
@@ -98,10 +103,14 @@ def button(parent: tk.Misc, text: str, action: Callable, scale: float, *,
 
 # 編輯視窗才有的進階工具：圖示＋快捷鍵，維持單列工具列寬度。名稱用於狀態列提示。
 EXTRA_TOOLS: tuple[tuple[ToolMode, str, str], ...] = (
-    ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"), ("arrow", "A", "箭頭"),
+    ("rect", "U", "矩形框"), ("ellipse", "O", "圓形框"),
+    ("solid", "F", "實心方框"), ("hlrect", "Y", "醒目提示方框"), ("arrow", "A", "箭頭"), ("line", "L", "線條"),
     ("text", "T", "文字"), ("mosaic", "X", "馬賽克"), ("crop", "C", "裁切"),
     ("snip", "N", "擷取成新圖"),
 )
+
+
+RAIL_COLORS = {"rect": "#FF9396", "ellipse": "#FF9396", "arrow": "#FF9396", "line": "#FF9396", "hlrect": "#F9D86A"}
 
 
 def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
@@ -117,16 +126,27 @@ def tools(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.
 
 
 def tool_rail(parent: tk.Misc, scale: float, choose: Callable) -> dict[ToolMode, tk.Button]:
-    """畫布左側的直排工具列（矩形、圓形、箭頭、文字、馬賽克、裁切、擷取成新圖），不佔上方工具列寬度。"""
+    """畫布左側的直排工具列（矩形、圓形、實心、醒目提示、箭頭、線條、文字、馬賽克、裁切、擷取成新圖），不佔上方工具列寬度。
+
+    視窗太矮放不下一欄時自動排成多欄，按鈕不會被擠出畫面。
+    """
     rail = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
     rail.pack(side="left", fill="y")
     buttons = {}
     for mode, key, _name in EXTRA_TOOLS:
         btn = button(rail, key, lambda m=mode: choose(m), scale, glyph=mode,
-                     color="#FF9396" if mode in ("rect", "ellipse", "arrow") else TEXT)
+                     color=RAIL_COLORS.get(mode, TEXT))
         btn.configure(padx=round(6 * scale), pady=round(3 * scale), anchor="w")
-        btn.pack(side="top", fill="x")
         buttons[mode] = btn
+
+    def arrange(height: int) -> None:
+        tallest = max(btn.winfo_reqheight() for btn in buttons.values())
+        rows = max(1, min(len(buttons), (height - 4) // tallest))  # 4 是工具列上下留白
+        for i, btn in enumerate(buttons.values()):
+            btn.grid(row=i % rows, column=i // rows, sticky="ew")
+
+    arrange(10 ** 6)
+    rail.bind("<Configure>", lambda e: arrange(e.height))
     return buttons
 
 
@@ -332,12 +352,19 @@ def draw_live_stroke(canvas: tk.Canvas, points: list[tuple[float, float]], tool:
 
 
 def draw_live_shape(canvas: tk.Canvas, tool: str, a: tuple[float, float], b: tuple[float, float], width: int) -> None:
-    """畫出拖曳中的矩形、圓形、箭頭、馬賽克、裁切或擷取成新圖的範圍預覽。座標為畫布座標。"""
+    """畫出拖曳中的方框、圓形、箭頭、線條、馬賽克、裁切或擷取成新圖的範圍預覽。座標為畫布座標。"""
     canvas.delete("live_stroke")
     (x0, y0), (x1, y1) = a, b
     if tool == "arrow":
         canvas.create_line(x0, y0, x1, y1, fill="#EF4444", width=width, capstyle=tk.ROUND,
                            arrow=tk.LAST, arrowshape=(width * 4, width * 4, width * 2), tags="live_stroke")
+    elif tool == "line":
+        canvas.create_line(x0, y0, x1, y1, fill="#EF4444", width=width, capstyle=tk.ROUND, tags="live_stroke")
+    elif tool == "solid":
+        canvas.create_rectangle(x0, y0, x1, y1, fill="#000000", outline=TEXT, tags="live_stroke")
+    elif tool == "hlrect":
+        canvas.create_rectangle(x0, y0, x1, y1, fill="#FACC15", outline="#FACC15", stipple="gray50",
+                                tags="live_stroke")
     elif tool == "ellipse":
         canvas.create_oval(x0, y0, x1, y1, outline="#EF4444", width=width, tags="live_stroke")
     elif tool == "rect":

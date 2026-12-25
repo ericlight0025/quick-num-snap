@@ -17,8 +17,9 @@ from .annotator import DEFAULT_STROKE_COLORS, AnnotationItem, AnnotationSession,
 
 UNDO_LIMIT = 50
 STROKE_TOOLS = ("pen", "highlighter")
-# 拖曳兩點即完成的工具：矩形框、圓形框、箭頭、馬賽克、裁切範圍，以及擷取成新圖的範圍。
-SHAPE_TOOLS = ("rect", "ellipse", "arrow", "mosaic", "crop", "snip")
+# 拖曳兩點即完成的工具：各種方框、圓形框、箭頭、線條、馬賽克、裁切範圍，以及擷取成新圖的範圍。
+SHAPE_TOOLS = ("rect", "ellipse", "arrow", "mosaic", "crop", "snip", "solid", "hlrect", "line")
+LINE_TOOLS = ("arrow", "line")  # 以長度而非寬高判斷，Shift 鎖定 45 度
 # 按住拖曳一定是畫新東西（不會抓起既有圖層）的工具
 DRAW_TOOLS = STROKE_TOOLS + SHAPE_TOOLS
 MAX_TYPING_LEN = 24
@@ -37,7 +38,7 @@ _TOOL_KEYS: dict[str, ToolMode] = {
 # 只在編輯視窗啟用的進階工具快捷鍵（擷圖畫面維持精簡）。字母避開既有的 B V P R H M 與 Ctrl 組合鍵。
 EXTRA_TOOL_KEYS: dict[str, ToolMode] = {
     "u": "rect", "o": "ellipse", "a": "arrow", "t": "text", "x": "mosaic", "c": "crop",
-    "n": "snip",
+    "n": "snip", "f": "solid", "y": "hlrect", "l": "line",
 }
 _ARROWS = {"Left": (-1.0, 0.0), "Right": (1.0, 0.0), "Up": (0.0, -1.0), "Down": (0.0, 1.0)}
 
@@ -70,7 +71,7 @@ class StrokeState:
 
 @dataclass
 class ShapeState:
-    """拖曳中的圖形或裁切範圍。end 已套用 Shift 限制（正方形、正圓或 45 度箭頭）。"""
+    """拖曳中的圖形或裁切範圍。end 已套用 Shift 限制（正方形、正圓或 45 度的箭頭與線條）。"""
 
     start: tuple[float, float]
     end: tuple[float, float]
@@ -216,7 +217,7 @@ class AnnotationEditor:
             return end
         sx, sy = start
         dx, dy = end[0] - sx, end[1] - sy
-        if self.tool == "arrow":  # 每 45 度一格
+        if self.tool in LINE_TOOLS:  # 每 45 度一格
             angle = round(math.atan2(dy, dx) / (math.pi / 4)) * (math.pi / 4)
             length = math.hypot(dx, dy)
             return self._clamp(sx + math.cos(angle) * length, sy + math.sin(angle) * length)
@@ -251,7 +252,7 @@ class AnnotationEditor:
                 self.session.set_crop((ax, ay, bx, by), self.width, self.height)
             self._commit(before, "crop")
             return
-        if self.tool == "arrow":
+        if self.tool in LINE_TOOLS:
             too_small = math.hypot(bx - ax, by - ay) < MIN_SHAPE_SIZE * 2
         else:
             too_small = abs(bx - ax) < MIN_SHAPE_SIZE or abs(by - ay) < MIN_SHAPE_SIZE
