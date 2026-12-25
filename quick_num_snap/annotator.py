@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 import re
@@ -581,6 +581,15 @@ class AnnotationSession:
         # 畫面顯示馬賽克時取樣的底圖（輸出時以 render_onto_image 收到的底圖為準）。
         self.base_image: Image.Image | None = None
         self.skipped_layers: int = 0  # 從檔案載入時因內容損壞而略過的圖層數
+
+    def snapshot(self) -> AnnotationSession:
+        """目前圖層的獨立副本；之後的編輯不會影響它，可交給背景執行緒存檔。"""
+        copy = AnnotationSession(self.current_scale, self.badge_color)
+        copy.items = [replace(item, points=list(item.points) if item.points is not None else None)
+                      for item in self.items]
+        copy.crop = self.crop
+        copy.base_image = self.base_image
+        return copy
 
     def next_badge_number(self) -> int:
         used = {item.badge_num for item in self.items if item.kind == "badge" and item.badge_num is not None}

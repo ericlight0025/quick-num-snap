@@ -92,6 +92,22 @@ class OcrSaveCoordinator:
         return finish_pending_text(ticket, self.ocr_text) if ticket else None
 
 
+def _uncovered(
+    area: tuple[int, int, int, int] | None, cover: tuple[int, int, int, int] | None,
+) -> list[tuple[int, int, int, int]]:
+    """area 中沒有被 cover 蓋到的部分，切成最多四個互不重疊的長方形。"""
+    if area is None:
+        return []
+    x1, y1, x2, y2 = area
+    if cover is None:
+        return [area]
+    cx1, cy1, cx2, cy2 = max(x1, cover[0]), max(y1, cover[1]), min(x2, cover[2]), min(y2, cover[3])
+    if cx1 >= cx2 or cy1 >= cy2:
+        return [area]
+    parts = [(x1, y1, x2, cy1), (x1, cy2, x2, y2), (x1, cy1, cx1, cy2), (cx2, cy1, x2, cy2)]
+    return [p for p in parts if p[2] > p[0] and p[3] > p[1]]
+
+
 class CaptureOverlay:
     """全螢幕凍結擷圖層：框選 → 可直接標數字/移動圖層 + 下方即時 OCR → Enter 暫存並自動回到主編輯視窗。"""
 
@@ -146,7 +162,7 @@ class CaptureOverlay:
         self._ocr_displayed = ""
 
         self._dim_tk: ImageTk.PhotoImage | None = None
-        self._live_crop_tk: ImageTk.PhotoImage | None = None
+        self._bright_area: tuple[int, int, int, int] | None = None  # 底圖上目前以原亮度顯示的範圍
         self._annot_sprite_tks: list[ImageTk.PhotoImage] = []
         self._sprite_cache = ui.SpriteCache()
 
@@ -283,6 +299,7 @@ class CaptureOverlay:
             y1, y2 = sorted((max(0, sy), min(self.vh, event.y)))
             if (x2 - x1) < 10 or (y2 - y1) < 10:
                 self.canvas.delete("selection_box")
+                self._show_bright_area(None)
                 return
             self._enter_annotation_phase(x1, y1, x2, y2)
             return
@@ -291,12 +308,18 @@ class CaptureOverlay:
             self.edit.release()
             self._refresh_annotations()
 
+    def _show_bright_area(self, area: tuple[int, int, int, int] | None) -> None:
+        """讓底圖只有 area 是原本亮度。只改寫和上次不同的長條，框選大範圍時不必每一步重做整張圖。"""
+        old, self._bright_area = self._bright_area, area
+        for source, strips in ((self.dim_img, _uncovered(old, area)), (self.full_img, _uncovered(area, old))):
+            for strip in strips:
+                photo = ImageTk.PhotoImage(source.crop(strip))
+                self.canvas.tk.call(str(self._dim_tk), "copy", str(photo), "-to", strip[0], strip[1],
+                                    "-compositingrule", "set")
+
     def _draw_live_selection(self, x1: int, y1: int, x2: int, y2: int) -> None:
         self.canvas.delete("selection_box")
-        if (x2 - x1) >= 2 and (y2 - y1) >= 2:
-            sub = self.full_img.crop((x1, y1, x2, y2))
-            self._live_crop_tk = ImageTk.PhotoImage(sub)
-            self.canvas.create_image(x1, y1, image=self._live_crop_tk, anchor="nw", tags="selection_box")
+        self._show_bright_area((x1, y1, x2, y2) if (x2 - x1) >= 2 and (y2 - y1) >= 2 else None)
 
         self.canvas.create_rectangle(
             x1,
