@@ -792,16 +792,5 @@ class TestClipboardErrorReportingAndLogging(unittest.TestCase):
             host.stop()
 
 
-def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, _pattern: str | None) -> unittest.TestSuite:
-    # 共用編輯邏輯的純 Python 測試放在 test_editing.py，可在非 Windows 平台單獨執行；
-    # 這裡一併載入，既有的測試指令與 GitHub Actions 不必修改就會執行。
-    try:
-        from tests import test_editing
-    except ImportError:  # 直接執行 python tests/test_quick_num_snap.py
-        import test_editing
-    tests.addTests(loader.loadTestsFromModule(test_editing))
-    return tests
-
-
 if __name__ == "__main__":
     unittest.main()

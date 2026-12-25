@@ -16,9 +16,9 @@ from quick_num_snap.hotkey_settings import HotkeySettingsDialog, hotkey_from_eve
 from quick_num_snap.win32_bridge import MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, parse_hotkey_spec
 
 try:
-    from tests.test_full_features import UiTestCase
+    from tests.ui_support import UiTestCase
 except ImportError:  # 直接執行 python tests/test_hotkey_settings.py
-    from test_full_features import UiTestCase
+    from ui_support import UiTestCase
 
 SHIFT, CTRL, ALT = 0x0001, 0x0004, 0x20000
 
