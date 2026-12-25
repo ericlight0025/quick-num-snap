@@ -17,6 +17,7 @@ from .annotator import (
 from .background_job import LatestJob
 from .config import AppConfig
 from .editing import ARROW_KEYS, DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
+from .input_dialog import ask_text
 from .logging_utils import get_logger
 from .pin_window import PinWindow
 from .storage import (
@@ -484,109 +485,27 @@ class HistoryWindow:
         if self._selected_capture_idx is None or not (0 <= self._selected_capture_idx < len(self.captures)):
             return
         cap = self.captures[self._selected_capture_idx]
-        s = self.ui_scale
-        border_px = max(1, int(round(s)))
 
-        dlg = tk.Toplevel(self.win)
-        dlg.title("重新命名圖片")
-        dlg.configure(bg=ui.PANEL)
-        dlg.transient(self.win)
-        dlg.resizable(False, False)
-
-        dw = int(440 * s)
-        dh = int(170 * s)
-        wx = self.win.winfo_rootx() + max(20, (self.win.winfo_width() - dw) // 2)
-        wy = self.win.winfo_rooty() + max(20, (self.win.winfo_height() - dh) // 3)
-        dlg.geometry(f"{dw}x{dh}+{wx}+{wy}")
-
-        wrap = tk.Frame(
-            dlg,
-            bg=ui.PANEL,
-            padx=int(20 * s),
-            pady=int(16 * s),
-            highlightbackground=ui.LINE,
-            highlightthickness=border_px,
-        )
-        wrap.pack(fill="both", expand=True)
-
-        tk.Label(
-            wrap,
-            text="重新命名圖片（同步更新 .png 與 .txt）",
-            bg=ui.PANEL,
-            fg=ui.TEXT,
-            font=("Microsoft JhengHei UI", 10, "bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(0, int(10 * s)))
-
-        name_var = tk.StringVar(value=cap.stem)
-        entry = tk.Entry(
-            wrap,
-            textvariable=name_var,
-            bg=ui.SURFACE,
-            fg=ui.TEXT,
-            insertbackground=ui.ACCENT,
-            selectbackground=ui.PRIMARY,
-            selectforeground="#FFFFFF",
-            relief="flat",
-            highlightbackground=ui.LINE,
-            highlightcolor=ui.ACCENT,
-            highlightthickness=border_px,
-            font=("Microsoft JhengHei UI", 10),
-        )
-        entry.pack(fill="x", ipady=int(5 * s))
-
-        err_var = tk.StringVar(value="")
-        btn_row = tk.Frame(wrap, bg=ui.PANEL)
-        btn_row.pack(fill="x", pady=(int(12 * s), 0))
-
-        tk.Label(
-            btn_row,
-            textvariable=err_var,
-            bg=ui.PANEL,
-            fg="#F87171",
-            font=("Microsoft JhengHei UI", 9),
-            anchor="w",
-        ).pack(side="left")
-
-        def _confirm() -> None:
+        def rename(raw_new: str) -> str | None:
             # 全域熱鍵與 --history 訊息不受 Tk 的 grab_set 限制。
             idx = self._selected_capture_idx
             if idx is None or idx >= len(self.captures) or self.captures[idx] is not cap:
-                _cancel()
                 self._flash_status("目前擷圖已變更，請重新選取後改名", is_error=True)
-                return
-            raw_new = name_var.get().strip()
+                return None
             self._saver.wait()  # 改名會移動檔案，先等背景存檔寫完
             try:
-                updated = rename_capture(cap, raw_new)
+                updated = rename_capture(cap, raw_new.strip())
             except (ValueError, FileExistsError, OSError) as exc:
-                err_var.set(str(exc))
-                entry.focus_set()
-                return
-
+                return str(exc)
             self.captures[idx] = updated
             self._update_card(idx)
             self._update_file_meta_label(updated)
-            dlg.destroy()
             self._flash_status(f"已重新命名為 {updated.png_path.name}", is_error=False)
-            self.editor_canvas.focus_set()
+            return None
 
-        def _cancel() -> None:
-            dlg.destroy()
-            self.editor_canvas.focus_set()
-
-        ui.button(btn_row, "確定 (Enter)", _confirm, s, tone="primary").pack(
-            side="right", padx=(int(8 * s), 0)
-        )
-        ui.button(btn_row, "取消 (Esc)", _cancel, s).pack(side="right")
-
-        entry.bind("<Return>", lambda _e: (_confirm(), "break")[1])
-        entry.bind("<KP_Enter>", lambda _e: (_confirm(), "break")[1])
-        dlg.bind("<Escape>", lambda _e: (_cancel(), "break")[1])
-
-        dlg.grab_set()
-        entry.focus_set()
-        entry.selection_range(0, "end")
+        ask_text(self.win, self.ui_scale, "重新命名圖片（同步更新 .png 與 .txt）", cap.stem,
+                 lambda _text: self.editor_canvas.focus_set(),
+                 title="重新命名圖片", height=170, submit=rename)
 
     # ---------------- 清單載入與切換 ----------------
     def refresh_list(self, select_stem: str | None = None) -> None:
@@ -1304,52 +1223,22 @@ class HistoryWindow:
     def _prompt_text(self, title: str, initial: str, style: TextStyle | None,
                      on_ok: Callable[[str, TextStyle | None], object]) -> None:
         """文字方塊輸入框：可用輸入法打中文，並選擇簡單或鮮豔樣式；Enter 確定、Esc 取消。"""
-        s = self.ui_scale
-        border_px = max(1, int(round(s)))
         cap_idx = self._selected_capture_idx
-        dlg = tk.Toplevel(self.win)
-        dlg.title(title)
-        dlg.configure(bg=ui.PANEL)
-        dlg.transient(self.win)
-        dlg.resizable(False, False)
-        dw, dh = int(440 * s), int(150 * s)
-        wx = self.win.winfo_rootx() + max(20, (self.win.winfo_width() - dw) // 2)
-        wy = self.win.winfo_rooty() + max(20, (self.win.winfo_height() - dh) // 3)
-        dlg.geometry(f"{dw}x{dh}+{wx}+{wy}")
-        wrap = tk.Frame(dlg, bg=ui.PANEL, padx=int(20 * s), pady=int(14 * s),
-                        highlightbackground=ui.LINE, highlightthickness=border_px)
-        wrap.pack(fill="both", expand=True)
-        tk.Label(wrap, text=title, bg=ui.PANEL, fg=ui.TEXT, font=ui.font(s, 13, True),
-                 anchor="w").pack(fill="x", pady=(0, int(8 * s)))
-        value = tk.StringVar(value=initial)
-        entry = tk.Entry(wrap, textvariable=value, bg=ui.SURFACE, fg=ui.TEXT, insertbackground=ui.ACCENT,
-                         selectbackground=ui.PRIMARY, selectforeground="#FFFFFF", relief="flat",
-                         highlightbackground=ui.LINE, highlightcolor=ui.ACCENT,
-                         highlightthickness=border_px, font=ui.font(s, 14))
-        entry.pack(fill="x", ipady=int(4 * s))
-        row = tk.Frame(wrap, bg=ui.PANEL)
-        row.pack(fill="x", pady=(int(10 * s), 0))
-        chosen_style = ui.text_style_picker(row, s, style, entry.focus_set)
+        chosen_style: Callable[[], TextStyle | None] = lambda: style
 
-        def close(apply: bool) -> None:
-            text = value.get()
-            dlg.destroy()
+        def add_style_picker(row: tk.Frame, entry: tk.Entry) -> None:
+            nonlocal chosen_style
+            chosen_style = ui.text_style_picker(row, self.ui_scale, style, entry.focus_set)
+
+        def done(text: str | None) -> None:
             # 輸入期間切換到別張擷圖時，不把文字加到另一張圖上。
-            if apply and cap_idx == self._selected_capture_idx and self._base_img is not None:
+            if text is not None and cap_idx == self._selected_capture_idx and self._base_img is not None:
                 on_ok(text, chosen_style())
                 self._apply()
             self.editor_canvas.focus_set()
 
-        ui.button(row, "確定 (Enter)", lambda: close(True), s, tone="primary").pack(side="right", padx=(int(8 * s), 0))
-        ui.button(row, "取消 (Esc)", lambda: close(False), s).pack(side="right")
-        entry.bind("<Return>", lambda _e: (close(True), "break")[1])
-        entry.bind("<KP_Enter>", lambda _e: (close(True), "break")[1])
-        dlg.bind("<Escape>", lambda _e: (close(False), "break")[1])
-        dlg.protocol("WM_DELETE_WINDOW", lambda: close(False))
-        self._text_dialog = dlg
-        dlg.grab_set()
-        entry.focus_set()
-        entry.selection_range(0, "end")
+        self._text_dialog = ask_text(self.win, self.ui_scale, title, initial, done, height=150,
+                                     extras=add_style_picker)
 
     def _on_canvas_left_drag(self, event: tk.Event) -> None:
         self._mouse_canvas_pos = (event.x, event.y)

@@ -341,6 +341,18 @@ class TestOverlayFeatures(UiTestCase):
         self.key(ov.canvas, "Return")
         self.assertEqual(self.results[0].saved.stem, "報價_單")
 
+    def test_f2_prename_escape_keeps_name_and_overlay(self) -> None:
+        ov = self.open()
+        ov._custom_name = "原本"
+        self.key(ov.canvas, "F2")
+        dlg = [w for w in ov.top.winfo_children() if isinstance(w, tk.Toplevel)][0]
+        entry = self.find(dlg, tk.Entry)
+        entry.delete(0, "end")
+        self.key(entry, "Escape")
+        self.assertFalse(dlg.winfo_exists())
+        self.assertTrue(ov.top.winfo_exists())  # Esc 只關輸入框，不取消擷圖
+        self.assertEqual(ov._custom_name, "原本")
+
     @staticmethod
     def find(w: tk.Misc, cls: type) -> tk.Misc:
         stack = [w]
@@ -857,8 +869,14 @@ class TestEditorFeatures(UiTestCase):
             entry.insert(0, name)
             self.key(entry, "Return")
             self.assertEqual(bool(dlg.winfo_exists()), not ok)
-            if not ok:
-                dlg.destroy()
+            if not ok:  # 檔名重複：留在視窗上顯示原因，按鈕不會被訊息擠掉
+                dlg.update()
+                self.assert_buttons_fit(dlg, ["確定", "取消"])
+                row = dlg.winfo_children()[0].winfo_children()[-1]
+                self.assertTrue([w for w in row.winfo_children() if type(w) is tk.Label and w.cget("text")])
+                self.key(entry, "Escape")
+                self.assertFalse(dlg.winfo_exists())
+                self.assertEqual(self.root.focus_get(), self.c)
         self.assertEqual({x.stem for x in list_recent_captures(self.dir)}, {"cap0", "新檔名"})
 
     def test_copy_and_save_text_buttons(self) -> None:

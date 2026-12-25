@@ -12,6 +12,7 @@ from . import studio as ui
 from .annotator import AnnotationSession, ToolMode, stroke_width_for
 from .config import AppConfig
 from .editing import STROKE_TOOLS, AnnotationEditor, key_modifiers
+from .input_dialog import ask_text
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
 from .storage import PendingText, SavedCapture, finish_pending_text, pending_text, save_capture_pair, update_capture_text
@@ -686,73 +687,23 @@ class CaptureOverlay:
         if self.edit.typing is not None:
             self.edit.commit_typing()
             self._refresh_annotations()
-        s = self.ui_scale
-        border_px = max(1, int(round(s)))
 
-        dlg = tk.Toplevel(self.top)
-        dlg.overrideredirect(True)
-        dlg.attributes("-topmost", True)
-        dlg.configure(bg=ui.LINE)
+        def done(text: str | None) -> None:
+            if text is not None:
+                from .storage import sanitize_capture_stem
 
-        dw, dh = int(440 * s), int(120 * s)
-        left, top, right, bottom = monitor_bounds(
-            self.vx + self._mouse_pos[0], self.vy + self._mouse_pos[1],
-            (self.vx, self.vy, self.vx + self.vw, self.vy + self.vh),
-        )
-        dx = left + (right - left - dw) // 2
-        dy = top + (bottom - top - dh) // 3
-        dlg.geometry(f"{dw}x{dh}+{dx}+{dy}")
-
-        wrap = tk.Frame(dlg, bg=ui.PANEL, padx=int(18 * s), pady=int(14 * s))
-        wrap.pack(fill="both", expand=True, padx=border_px, pady=border_px)
-
-        tk.Label(
-            wrap,
-            text="圖片檔名（Enter 確定 · Esc 取消 · 留空用預設）",
-            bg=ui.PANEL,
-            fg=ui.TEXT,
-            font=("Microsoft JhengHei UI", 9, "bold"),
-            anchor="w",
-        ).pack(fill="x", pady=(0, int(8 * s)))
-
-        name_var = tk.StringVar(value=self._custom_name)
-        entry = tk.Entry(
-            wrap,
-            textvariable=name_var,
-            bg=ui.SURFACE,
-            fg=ui.TEXT,
-            insertbackground=ui.ACCENT,
-            relief="flat",
-            highlightbackground=ui.LINE,
-            highlightcolor=ui.ACCENT,
-            highlightthickness=border_px,
-            font=("Microsoft JhengHei UI", 10),
-        )
-        entry.pack(fill="x", ipady=int(4 * s))
-
-        def _close(apply: bool) -> None:
-            if apply:
-                raw = name_var.get().strip()
-                if raw:
-                    try:
-                        from .storage import sanitize_capture_stem
-
-                        self._custom_name = sanitize_capture_stem(raw)
-                    except ValueError:
-                        self._custom_name = ""
-                else:
+                try:
+                    self._custom_name = sanitize_capture_stem(text.strip()) if text.strip() else ""
+                except ValueError:
                     self._custom_name = ""
-            dlg.destroy()
             self._update_hint_bar()
             self.top.focus_force()
             self.canvas.focus_set()
 
-        entry.bind("<Return>", lambda _e: (_close(True), "break")[1])
-        entry.bind("<KP_Enter>", lambda _e: (_close(True), "break")[1])
-        entry.bind("<Escape>", lambda _e: (_close(False), "break")[1])
-        dlg.focus_force()
-        entry.focus_set()
-        entry.selection_range(0, "end")
+        ask_text(self.top, self.ui_scale, "圖片檔名（Enter 確定 · Esc 取消 · 留空用預設）", self._custom_name, done,
+                 height=120, bounds=monitor_bounds(
+                     self.vx + self._mouse_pos[0], self.vy + self._mouse_pos[1],
+                     (self.vx, self.vy, self.vx + self.vw, self.vy + self.vh)))
 
     def _refresh_annotations(self) -> None:
         """圖層、筆畫預覽與提示列一起更新。"""
