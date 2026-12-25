@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont
 AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic",
                          "solid", "hlrect", "line"]
 ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip",
-                   "solid", "hlrect", "line", "eraser"]
+                   "solid", "hlrect", "line", "eraser", "pan"]
 
 # 以兩個端點（起點、終點）記錄的圖形圖層；與筆畫一樣存在 points，移動時整組平移。
 SHAPE_KINDS = ("rect", "ellipse", "arrow", "mosaic", "solid", "hlrect", "line")

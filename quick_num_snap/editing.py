@@ -40,8 +40,9 @@ _TOOL_KEYS: dict[str, ToolMode] = {
 EXTRA_TOOL_KEYS: dict[str, ToolMode] = {
     "u": "rect", "o": "ellipse", "a": "arrow", "t": "text", "x": "mosaic", "c": "crop",
     "n": "snip", "f": "solid", "y": "hlrect", "l": "line", "e": "eraser",
+    "g": "pan",
 }
-_ARROWS = {"Left": (-1.0, 0.0), "Right": (1.0, 0.0), "Up": (0.0, -1.0), "Down": (0.0, 1.0)}
+ARROW_KEYS = {"Left": (-1.0, 0.0), "Right": (1.0, 0.0), "Up": (0.0, -1.0), "Down": (0.0, 1.0)}
 
 
 def key_modifiers(state: int) -> tuple[bool, bool]:
@@ -128,7 +129,7 @@ class AnnotationEditor:
         """換成另一張圖片：清除選取、進行中的操作及復原紀錄，保留目前工具。"""
         self.session = session
         self.width, self.height = float(width), float(height)
-        self.selected: int | None = len(session.items) - 1 if session.items else None
+        self._select_last()
         self.hover: int | None = None
         self.stroke: StrokeState | None = None
         self.shape: ShapeState | None = None
@@ -157,7 +158,8 @@ class AnnotationEditor:
 
     def _select_last(self) -> None:
         items = self.session.items
-        self.selected = len(items) - 1 if items else None
+        # 移動畫面工具不選取任何圖層，畫面上也不出現選取框。
+        self.selected: int | None = len(items) - 1 if items and self.tool != "pan" else None
 
     def _clamp(self, x: float, y: float) -> tuple[float, float]:
         return max(0.0, min(self.width, x)), max(0.0, min(self.height, y))
@@ -167,6 +169,8 @@ class AnnotationEditor:
         """在圖片範圍內按下左鍵：開始筆畫、選取並準備拖曳既有圖層，或新增序號。"""
         self.finish_gesture()
         self.text_request = self.snip_request = None
+        if self.tool == "pan":  # 只移動畫面，由視窗處理
+            return
         if self.tool in STROKE_TOOLS:
             self.selected = None
             self.stroke = StrokeState([(x, y)], [(x, y)])
@@ -362,6 +366,8 @@ class AnnotationEditor:
         self.text_request = self.snip_request = None
         self.tool = mode
         self.hover = None
+        if mode == "pan":
+            self.selected = None
 
     def color_target(self) -> tuple[str, str] | None:
         """目前可以換色的對象 (種類, 顏色)：使用畫筆時是之後的筆畫，其他工具則是選取中的筆畫圖層。"""
@@ -526,15 +532,18 @@ class AnnotationEditor:
             if tool is not None:
                 self.set_tool(tool)
                 return "tool"
+        if self.tool == "pan":  # 其餘按鍵都會改到標註，移動畫面時不處理
+            return ""
+        if self.typing is None and not ctrl:
             steps = bracket_steps(keysym)
             if steps:
                 hit = self.session.hit_test(*pointer)
                 self.resize(hit, steps)
                 return "resize" if hit is not None else "default_scale"
         if self.typing is None and self.selected is not None:
-            if keysym in _ARROWS:
+            if keysym in ARROW_KEYS:
                 step = 10.0 if shift else 1.0
-                ux, uy = _ARROWS[keysym]
+                ux, uy = ARROW_KEYS[keysym]
                 self.nudge(ux * step, uy * step)
                 return "nudge"
             if keysym == "Delete":

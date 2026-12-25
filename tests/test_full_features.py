@@ -937,6 +937,51 @@ class TestEditorFeatures(UiTestCase):
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "1", "2"])
 
+    def test_pan_tool_moves_view_without_editing(self) -> None:
+        hw, c = self.open(), self.c
+        self.click(c, *self.at(120, 100))
+        hw._edit.add_text("說明", 250, 200)
+        hw._apply()
+        before, copies, undo = hw._session.to_list(), len(self.images), hw._edit.undo_count
+
+        self.key(c, "g")
+        self.assertEqual((hw._edit.tool, hw._edit.selected, str(c.cget("cursor"))), ("pan", None, "hand2"))
+        self.assertEqual(hw._tool_btns["pan"].cget("bg"), ui.SELECT)
+        # 從標註上、空白處、圖片外開始拖曳，都只移動畫面
+        for start in (self.at(120, 100), self.at(400, 250), (3, 3)):
+            x, y = hw._off_x, hw._off_y
+            self.drag(c, start, (int(start[0]) + 60, int(start[1]) + 35))
+            self.assertAlmostEqual(hw._off_x - x, 60, delta=1)
+            self.assertAlmostEqual(hw._off_y - y, 35, delta=1)
+            self.assertEqual(str(c.cget("cursor")), "hand2")
+        for name, dx, dy in (("Left", -1, 0), ("Right", 1, 0), ("Up", 0, -1), ("Down", 0, 1)):
+            x, y = hw._off_x, hw._off_y
+            self.key(c, name)
+            self.assertEqual((round(hw._off_x - x), round(hw._off_y - y)),
+                             (round(dx * 40 * hw.ui_scale), round(dy * 40 * hw.ui_scale)))
+        # 其他會改到標註的操作全部沒有作用
+        self.click(c, *self.at(120, 100), button=3)
+        self.click(c, *self.at(250, 200))
+        self.click(c, *self.at(250, 200))
+        self.assertFalse(hw._text_dialog_open())
+        self.key(c, "Delete", "BackSpace", "5", "bracketright")
+        scale = hw._disp_scale
+        x, y = map(int, self.at(120, 100))
+        c.event_generate("<MouseWheel>", x=x, y=y, delta=120)
+        self.assertGreater(hw._disp_scale, scale)
+        self.assertIsNone(hw._edit.typing)
+        self.assertEqual((hw._session.to_list(), len(self.images), hw._edit.undo_count), (before, copies, undo))
+
+        # 換圖後也不會選取圖層；Ctrl+Z 仍可用，切回序號就能繼續標註
+        hw._load_capture_into_editor(0)
+        self.assertIsNone(hw._edit.selected)
+        self.key(c, "b")
+        self.click(c, *self.at(350, 100))
+        self.assertEqual(self.on_disk(), ["1", "說明", "2"])
+        self.key(c, "g")
+        self.key(c, "z", state=CTRL)
+        self.assertEqual((self.on_disk(), hw._edit.selected), (["1", "說明"], None))
+
     def test_tool_rail_fits_at_minimum_size(self) -> None:
         for dpi in (1.0, 1.5):
             with self.subTest(dpi=dpi), \
