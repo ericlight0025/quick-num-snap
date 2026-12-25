@@ -15,7 +15,7 @@ from .annotator import (
     DEFAULT_STROKE_COLORS, AnnotationSession, TextStyle, ToolMode, normalize_hex_color, stroke_width_for,
 )
 from .config import AppConfig
-from .editing import DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
+from .editing import ARROW_KEYS, DRAW_TOOLS, STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .logging_utils import get_logger
 from .pin_window import PinWindow
 from .storage import (
@@ -79,6 +79,7 @@ _TOOL_HINTS = {
     "crop": "裁切：拖曳選出要保留的範圍，單點一下取消裁切，Ctrl+Z 可復原",
     "snip": "擷取成新圖：在圖片上拖曳框選，放開後另存成新的一張，原圖不變",
     "eraser": "橡皮擦：點一下或拖過標註，整筆擦掉，Ctrl+Z 可復原",
+    "pan": "移動畫面：按住拖曳或按方向鍵移動圖片，不會改到標註；滾輪縮放，Ctrl+0 回到適應視窗",
 }
 
 
@@ -265,7 +266,7 @@ class HistoryWindow:
         self._status_lbl = tk.Label(footer, textvariable=self._status_var, bg=ui.SURFACE,
                                     font=ui.font(s, 12), anchor="w")
         self._status_lbl.pack(side="left")
-        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   U 框 O 圓 F 實心 Y 醒目 A 箭頭 L 線條 T 文字 X 馬賽克 C 裁切 N 擷取成新圖   ·   滾輪縮放   ·   Ctrl+Z 復原",
+        self._shortcuts = tk.Label(footer, text="數字鍵直接標記   ·   G 移動畫面 U 框 O 圓 F 實心 Y 醒目 A 箭頭 L 線條 T 文字 X 馬賽克 C 裁切 N 擷取成新圖   ·   滾輪縮放   ·   Ctrl+Z 復原",
                  bg=ui.SURFACE, fg=ui.MUTED, anchor="w", font=ui.font(s, 11))
         self._shortcuts.pack(side="left", fill="x", expand=True, padx=gap)
         tk.Frame(self.win, bg=ui.LINE, height=1).pack(side="bottom", fill="x")
@@ -962,7 +963,10 @@ class HistoryWindow:
 
     def _on_pan_end(self, _event: tk.Event) -> None:
         self._pan_drag_start = None
-        self.editor_canvas.configure(cursor="tcross")
+        self._reset_cursor()
+
+    def _reset_cursor(self) -> None:
+        self.editor_canvas.configure(cursor="hand2" if self._edit.tool == "pan" else "tcross")
 
     def _on_canvas_focus_out(self, event: tk.Event) -> None:
         set_ime_enabled(self.editor_canvas.winfo_id(), True)
@@ -972,7 +976,7 @@ class HistoryWindow:
         self._space_pan_held = False
         if self._pan_drag_start is not None:
             self._pan_drag_start = None
-            self.editor_canvas.configure(cursor="tcross")
+            self._reset_cursor()
 
     # ---------------- 座標轉換與視口裁切高速渲染 ----------------
     def _canvas_to_image_coords(self, cx: float, cy: float) -> tuple[float, float]:
@@ -1075,6 +1079,7 @@ class HistoryWindow:
     # ---------------- 工具模式、圖層拖曳、筆畫繪製、縮放、方向鍵微調 ----------------
     def _set_tool_mode(self, mode: ToolMode) -> None:
         self._edit.set_tool(mode)
+        self._reset_cursor()
         self._refresh_tool_button_styles()
         self._apply()
         self._show_tool_hint()
@@ -1173,7 +1178,7 @@ class HistoryWindow:
         if self._edit.typing_moved_away((event.x, event.y), 26.0 * self.ui_scale):
             self._apply()
 
-        if self._space_pan_held:
+        if self._space_pan_held or self._edit.tool == "pan":
             self.editor_canvas.configure(cursor="hand2")
             return
 
@@ -1198,7 +1203,7 @@ class HistoryWindow:
         self.editor_canvas.focus_set()
         if self._base_img is None:
             return
-        if self._space_pan_held:
+        if self._space_pan_held or self._edit.tool == "pan":
             self._on_pan_start(event)
             return
 
@@ -1221,12 +1226,12 @@ class HistoryWindow:
             self._prompt_text("新增文字方塊", "", self._text_style, add)
 
     def _on_canvas_double_click(self, event: tk.Event) -> None:
-        """雙擊文字方塊修改內容（橡皮擦以外的工具皆可）。
+        """雙擊文字方塊修改內容（橡皮擦與移動畫面以外的工具皆可）。
 
         Tk 的雙擊會取代第二次按下的事件，所以先照一般按下處理，行為和單擊相同。
         """
         self._on_canvas_left_down(event)
-        if self._base_img is None or self._space_pan_held or self._text_dialog_open() or self._edit.tool == "eraser":
+        if self._base_img is None or self._space_pan_held or self._text_dialog_open() or self._edit.tool in ("eraser", "pan"):
             return
         hit = self._session.hit_test(*self._canvas_to_image_coords(event.x, event.y))
         if hit is None or self._session.items[hit].kind != "text":
@@ -1348,7 +1353,7 @@ class HistoryWindow:
 
     def _on_canvas_right_down(self, event: tk.Event) -> None:
         self.editor_canvas.focus_set()
-        if self._base_img is None:
+        if self._base_img is None or self._edit.tool == "pan":
             return
         if self._edit.cancel_typing():
             self._redraw_editor_canvas()
@@ -1363,6 +1368,9 @@ class HistoryWindow:
             return
         ctrl_held, shift_held = key_modifiers(event.state)
         steps = 1 if event.delta > 0 else -1
+        if self._edit.tool == "pan":  # 移動畫面時滾輪一律縮放圖片，不調整標註大小
+            self._step_zoom(steps, anchor_canvas=(event.x, event.y))
+            return
 
         # Shift + 滾輪：快速調整目前畫筆／螢光筆／標號預設粗細
         if shift_held and not ctrl_held:
@@ -1385,7 +1393,7 @@ class HistoryWindow:
         if self._base_img is None:
             return None
         keysym = event.keysym
-        ctrl_held, _ = key_modifiers(event.state)
+        ctrl_held, shift_held = key_modifiers(event.state)
         typing = self._edit.typing is not None
 
         if keysym == "F2" or (ctrl_held and keysym.lower() == "r"):
@@ -1412,11 +1420,23 @@ class HistoryWindow:
             self._redraw_editor_canvas()
             return "break"
 
+        if self._edit.tool == "pan":
+            if keysym in ARROW_KEYS:
+                step = (160 if shift_held else 40) * self.ui_scale
+                ux, uy = ARROW_KEYS[keysym]
+                self._pan_x += ux * step
+                self._pan_y += uy * step
+                self._redraw_editor_canvas()
+                return "break"
+            if keysym == "BackSpace":
+                return "break"  # 移動畫面時不復原標註，要復原請按 Ctrl+Z
+
         w, h = self._base_img.size
         ix, iy = self._canvas_to_image_coords(*self._mouse_canvas_pos)
         typing_at = (max(16.0, min(float(w - 16), ix)), max(16.0, min(float(h - 16), iy)))
         action = self._edit.handle_key(keysym, event.char, event.state, (ix, iy), typing_at, self._mouse_canvas_pos)
         if action == "tool":
+            self._reset_cursor()
             self._refresh_tool_button_styles()
             self._apply()
             self._show_tool_hint()
