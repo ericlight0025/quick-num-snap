@@ -15,10 +15,7 @@ from .editing import STROKE_TOOLS, AnnotationEditor, key_modifiers
 from .input_dialog import ask_text
 from .logging_utils import get_logger
 from .ocr_engine import OcrOutcome, WindowsOcrWorker
-from .storage import (
-    PendingText, SavedCapture, finish_pending_text, pending_text, sanitize_capture_stem, save_capture_pair,
-    update_capture_text,
-)
+from .storage import PendingText, SavedCapture, finish_pending_text, pending_text, save_capture_pair, update_capture_text
 from .win32_bridge import (
     copy_image_to_clipboard,
     copy_text_to_clipboard,
@@ -670,6 +667,8 @@ class CaptureOverlay:
 
         def done(text: str | None) -> None:
             if text is not None:
+                from .storage import sanitize_capture_stem
+
                 try:
                     self._custom_name = sanitize_capture_stem(text.strip()) if text.strip() else ""
                 except ValueError:
