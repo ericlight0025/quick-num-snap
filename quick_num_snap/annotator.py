@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic"]
-ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop"]
+ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip"]
 
 # 以兩個端點（起點、終點）記錄的圖形圖層；與筆畫一樣存在 points，移動時整組平移。
 SHAPE_KINDS = ("rect", "ellipse", "arrow", "mosaic")
@@ -716,6 +716,18 @@ class AnnotationSession:
 
     def render_onto_image(self, base_image: Image.Image) -> Image.Image:
         """將馬賽克、螢光筆、紅筆、圖形與標號合成到原始擷圖上，再套用裁切，回傳最終 RGB 圖檔。"""
+        return self._render(base_image, self.crop)
+
+    def render_region(self, base_image: Image.Image, rect: tuple[int, int, int, int]) -> Image.Image | None:
+        """只輸出 rect 範圍（含標註，馬賽克不會還原）。已裁切時只取裁切範圍內的部分，完全在外面回傳 None。"""
+        x0, y0, x1, y1 = rect
+        cx0, cy0, cx1, cy1 = self.crop or (0, 0, base_image.width, base_image.height)
+        box = (max(0, x0, cx0), max(0, y0, cy0), min(base_image.width, x1, cx1), min(base_image.height, y1, cy1))
+        if box[2] <= box[0] or box[3] <= box[1]:
+            return None
+        return self._render(base_image, box)
+
+    def _render(self, base_image: Image.Image, crop: tuple[int, int, int, int] | None) -> Image.Image:
         rgba = base_image.convert("RGBA")
         for idx in self.ordered_indices_for_render():
             item = self.items[idx]
@@ -723,8 +735,8 @@ class AnnotationSession:
             px = int(round(item.x - sprite.width / 2.0))
             py = int(round(item.y - sprite.height / 2.0))
             rgba.alpha_composite(sprite, dest=(px, py))
-        if self.crop is not None:
-            x0, y0, x1, y1 = self.crop
+        if crop is not None:
+            x0, y0, x1, y1 = crop
             box = (max(0, x0), max(0, y0), min(rgba.width, x1), min(rgba.height, y1))
             if box[2] > box[0] and box[3] > box[1]:
                 rgba = rgba.crop(box)

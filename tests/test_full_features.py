@@ -839,7 +839,7 @@ class TestEditorFeatures(UiTestCase):
                 hw.win.geometry("%dx%d" % hw.win.minsize())
                 hw.win.update()
                 bottom = hw.editor_canvas.winfo_rooty() + hw.editor_canvas.winfo_height()
-                for mode in ("rect", "ellipse", "arrow", "text", "mosaic", "crop"):
+                for mode in ("rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip"):
                     btn = hw._tool_btns[mode]
                     self.assertTrue(btn.winfo_ismapped(), mode)
                     self.assertLessEqual(btn.winfo_rooty() + btn.winfo_height(), bottom + 2, mode)
@@ -886,6 +886,73 @@ class TestEditorFeatures(UiTestCase):
         self.assertIsNone(hw._session.crop)
         self.key(c, "z", state=CTRL)
         self.assertEqual(self.on_disk(), ["rect", "ellipse", "arrow"])
+
+    def test_snip_saves_region_as_new_capture_and_keeps_original(self) -> None:
+        hw, c = self.open(), self.c
+        got = []
+        hw.on_new_image = lambda saved, image: got.append((saved.stem, image.size))
+        self.key(c, "x")
+        self.drag(c, self.at(100, 100), self.at(200, 200))
+        source = hw.captures[0]
+        before = (source.png_path.read_bytes(), hw._session.to_list())
+        mosaic_px = self.images[-1].getpixel((150, 150))
+
+        self.key(c, "n")
+        self.drag(c, self.at(80, 60), self.at(280, 210))
+        self.assertEqual(len(hw.captures), 2)
+        new = hw.captures[hw._selected_capture_idx]
+        self.assertNotEqual(new.stem, source.stem)
+        with Image.open(new.png_path) as im:
+            size = im.size
+            self.assertEqual(im.getpixel((70, 90)), mosaic_px)
+        for value, want in zip(size, (200, 150)):
+            self.assertAlmostEqual(value, want, delta=2)
+        self.assertEqual(self.images[-1].size, size)
+        self.assertEqual(got, [(new.stem, size)])
+        self.assertEqual((hw._edit.tool, hw._session.items), ("badge", []))
+        self.assertEqual(source.png_path.read_bytes(), before[0])
+        self.assertEqual(load_capture_layers(source)[1].to_list(), before[1])
+
+    def test_snip_respects_existing_crop(self) -> None:
+        hw, c = self.open(), self.c
+        self.key(c, "c")
+        self.drag(c, self.at(200, 100), self.at(400, 250))
+        x0, y0, _x1, _y1 = hw._session.crop
+        self.key(c, "n")
+        self.drag(c, self.at(20, 20), self.at(100, 80))  # 完全在裁切範圍外
+        self.assertEqual(len(hw.captures), 1)
+        self.drag(c, self.at(100, 50), self.at(300, 200))
+        self.assertEqual(len(hw.captures), 2)
+        self.assertAlmostEqual(hw._base_img.width, 300 - x0, delta=2)
+        self.assertAlmostEqual(hw._base_img.height, 200 - y0, delta=2)
+
+    def test_snip_text_is_recognized_into_new_capture(self) -> None:
+        from quick_num_snap.__main__ import QuickNumSnapApp
+
+        self.cfg.ocr_enabled = True
+        with patch.object(WindowsOcrWorker, "start_background_warmup"), \
+                patch.object(WindowsOcrWorker, "recognize_image",
+                             return_value=OcrOutcome(ok=True, text="新圖文字", elapsed_ms=1, line_count=1)):
+            with patch("quick_num_snap.__main__.tk.Tk", return_value=self.root):
+                app = QuickNumSnapApp(self.cfg)
+            self.root.report_callback_exception = lambda _t, exc, _tb: self.errors.append(exc)
+            self.addCleanup(app._cleanup)
+            save_capture_pair(Image.new("RGB", (500, 300), "white"), "原圖文字", self.dir)
+            app._open_editor_window()
+            hw = app._history_win
+            self.root.update()
+            hw._snip_to_new_capture((50, 50, 250, 200))
+
+            def wait(left: int = 100) -> None:  # 背景執行緒要在 mainloop 執行中才能排程畫面更新
+                if left and not app._saved_ocr[-1].is_set():
+                    self.root.after(50, wait, left - 1)
+                else:
+                    self.root.after(50, self.root.quit)
+
+            wait()
+            self.root.mainloop()
+        self.assertEqual([cap.text for cap in list_recent_captures(self.dir)], ["新圖文字", "原圖文字"])
+        self.assertEqual(hw.text_box.get("1.0", "end-1c"), "新圖文字")
 
     def test_text_box_dialog_add_and_edit(self) -> None:
         hw, c = self.open(), self.c

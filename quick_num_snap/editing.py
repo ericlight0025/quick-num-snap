@@ -17,8 +17,8 @@ from .annotator import AnnotationItem, AnnotationSession, ToolMode
 
 UNDO_LIMIT = 50
 STROKE_TOOLS = ("pen", "highlighter")
-# 拖曳兩點即完成的工具：矩形框、圓形框、箭頭、馬賽克，以及裁切範圍。
-SHAPE_TOOLS = ("rect", "ellipse", "arrow", "mosaic", "crop")
+# 拖曳兩點即完成的工具：矩形框、圓形框、箭頭、馬賽克、裁切範圍，以及擷取成新圖的範圍。
+SHAPE_TOOLS = ("rect", "ellipse", "arrow", "mosaic", "crop", "snip")
 # 按住拖曳一定是畫新東西（不會抓起既有圖層）的工具
 DRAW_TOOLS = STROKE_TOOLS + SHAPE_TOOLS
 MAX_TYPING_LEN = 24
@@ -37,6 +37,7 @@ _TOOL_KEYS: dict[str, ToolMode] = {
 # 只在編輯視窗啟用的進階工具快捷鍵（擷圖畫面維持精簡）。字母避開既有的 B V P R H M 與 Ctrl 組合鍵。
 EXTRA_TOOL_KEYS: dict[str, ToolMode] = {
     "u": "rect", "o": "ellipse", "a": "arrow", "t": "text", "x": "mosaic", "c": "crop",
+    "n": "snip",
 }
 _ARROWS = {"Left": (-1.0, 0.0), "Right": (1.0, 0.0), "Up": (0.0, -1.0), "Down": (0.0, 1.0)}
 
@@ -122,6 +123,8 @@ class AnnotationEditor:
         self.typing: NumberInput | None = None
         # 文字工具點在空白處時記下位置，由視窗開輸入框，輸入完呼叫 add_text。
         self.text_request: tuple[float, float] | None = None
+        # 擷取成新圖工具拉好範圍時記下 (x0, y0, x1, y1)，由視窗存成新的一張；目前這張不變。
+        self.snip_request: tuple[int, int, int, int] | None = None
         self._undo: deque[list[dict]] = deque(maxlen=UNDO_LIMIT)
 
     @property
@@ -149,7 +152,7 @@ class AnnotationEditor:
     def press(self, x: float, y: float) -> None:
         """在圖片範圍內按下左鍵：開始筆畫、選取並準備拖曳既有圖層，或新增序號。"""
         self.finish_gesture()
-        self.text_request = None
+        self.text_request = self.snip_request = None
         if self.tool in STROKE_TOOLS:
             self.selected = None
             self.stroke = StrokeState([(x, y)], [(x, y)])
@@ -231,6 +234,12 @@ class AnnotationEditor:
         if shape is None or self.tool not in SHAPE_TOOLS:
             return
         (ax, ay), (bx, by) = shape.start, shape.end
+        if self.tool == "snip":
+            x0, x1 = sorted((int(round(ax)), int(round(bx))))
+            y0, y1 = sorted((int(round(ay)), int(round(by))))
+            if min(x1 - x0, y1 - y0) >= MIN_CROP_SIZE:
+                self.snip_request = (x0, y0, x1, y1)
+            return
         before = self.session.to_list()
         if self.tool == "crop":
             # 只點一下（沒拉出範圍）代表取消裁切，恢復完整圖片。
@@ -290,6 +299,8 @@ class AnnotationEditor:
         self._end_drag()
         if self.stroke is not None:
             self._finish_stroke()
+        if self.tool == "snip":
+            self.shape = None  # 沒放開滑鼠就被打斷時放棄，不擅自多存一張圖
         if self.shape is not None:
             self._finish_shape()
 
@@ -299,7 +310,7 @@ class AnnotationEditor:
         self._end_drag()
         self.stroke = None  # 畫到一半切換工具：放棄未完成的筆畫或圖形
         self.shape = None
-        self.text_request = None
+        self.text_request = self.snip_request = None
         self.tool = mode
         self.hover = None
 
