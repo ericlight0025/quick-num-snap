@@ -9,36 +9,33 @@ from typing import Literal
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .tool_defs import RED, TOOL_BY_MODE, YELLOW, ToolMode, modes_with_shape
+
 
 AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic",
                          "solid", "hlrect", "line"]
-ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip",
-                   "solid", "hlrect", "line", "eraser", "pan"]
 
 # 以兩個端點（起點、終點）記錄的圖形圖層；與筆畫一樣存在 points，移動時整組平移。
-SHAPE_KINDS = ("rect", "ellipse", "arrow", "mosaic", "solid", "hlrect", "line")
+SHAPE_KINDS = modes_with_shape("outline", "fill", "mosaic")
 # 有線寬的圖形（邊框、箭頭、線條）與整塊填滿的方框（實心、醒目提示）。
-OUTLINE_KINDS = ("rect", "ellipse", "arrow", "line")
-FILL_KINDS = ("solid", "hlrect")
+OUTLINE_KINDS = modes_with_shape("outline")
+FILL_KINDS = modes_with_shape("fill")
 # 對齊整數像素的範圍圖層，畫面與輸出的邊界一致。
-PIXEL_BOX_KINDS = ("mosaic",) + FILL_KINDS
+PIXEL_BOX_KINDS = modes_with_shape("mosaic", "fill")
 POINT_KINDS = ("pen", "highlighter") + SHAPE_KINDS
 KNOWN_KINDS = ("badge", "number", "text") + POINT_KINDS
 # 裁切範圍以特殊項目存進圖層清單（舊版讀到時因沒有文字會直接略過，不影響舊版開檔）。
 CROP_KIND = "crop"
-SHAPE_DEFAULT_HEX = "#EF4444"
 MAX_LOADED_TEXT_LEN = 1000  # 圖層檔裡單一文字的上限，避免損壞的檔案耗盡記憶體
 
 # 文字方塊樣式：None 是「簡單」（白底紅框標籤），vivid 是「鮮豔」（粗體亮橘字加白邊，沒有底框）。
 TextStyle = Literal["vivid"]
 VIVID_TEXT_HEX = "#FF5210"
 
-PEN_DEFAULT_HEX = "#EF4444"
-HIGHLIGHTER_DEFAULT_HEX = "#FFEB3B"
+PEN_DEFAULT_HEX = RED
+HIGHLIGHTER_DEFAULT_HEX = YELLOW
 DEFAULT_STROKE_COLORS = {"pen": PEN_DEFAULT_HEX, "highlighter": HIGHLIGHTER_DEFAULT_HEX}
-SOLID_DEFAULT_HEX = "#000000"
 HIGHLIGHT_ALPHA = 110  # 半透明約 43%（110/255），底下的深淺色文字都能清晰透出
-_SHAPE_COLORS = {"solid": SOLID_DEFAULT_HEX, "hlrect": HIGHLIGHTER_DEFAULT_HEX}
 
 _FONT_CANDIDATES = [
     r"C:\Windows\Fonts\msjhbd.ttc",   # 微軟正黑體 粗體
@@ -544,11 +541,11 @@ def get_item_sprite(
     if item.kind in FILL_KINDS:
         x0, y0, x1, y1 = _bbox(item.points or [(item.x, item.y)])
         return _render_fill_sprite_cached(item.kind, max(1, round(x1 - x0)), max(1, round(y1 - y0)),
-                                          item.color or _SHAPE_COLORS[item.kind])
+                                          item.color or TOOL_BY_MODE[item.kind].color)
     if item.kind in OUTLINE_KINDS:
         pts = item.points or [(item.x, item.y)]
         rel_pts = tuple((round(px - item.x, 1), round(py - item.y, 1)) for px, py in (pts[0], pts[-1]))
-        return _render_shape_sprite_cached(item.kind, rel_pts, scale_q, item.color or SHAPE_DEFAULT_HEX)
+        return _render_shape_sprite_cached(item.kind, rel_pts, scale_q, item.color or TOOL_BY_MODE[item.kind].color)
     if item.kind == "badge":
         return render_badge_sprite(item.text, scale_q=scale_q, hex_color=item.color or hex_color)
     if item.kind in ("pen", "highlighter"):
@@ -647,7 +644,7 @@ class AnnotationSession:
 
     def add_shape(
         self,
-        kind: Literal["rect", "ellipse", "arrow", "mosaic", "solid", "hlrect", "line"],
+        kind: AnnotationKind,
         start: tuple[float, float],
         end: tuple[float, float],
         scale: float | None = None,
@@ -664,7 +661,7 @@ class AnnotationSession:
             kind=kind,
             scale=scale if scale is not None else self.current_scale,
             points=pts,
-            color=None if kind == "mosaic" else (color or _SHAPE_COLORS.get(kind, SHAPE_DEFAULT_HEX)),
+            color=None if kind == "mosaic" else (color or TOOL_BY_MODE[kind].color),
         )
         item.recompute_center_from_points()
         self.items.append(item)
