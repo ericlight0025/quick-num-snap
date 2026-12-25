@@ -22,6 +22,7 @@ from .storage import (
     SavedCapture,
     list_recent_captures,
     load_capture_layers,
+    open_png,
     rename_capture,
     save_capture_pair,
     save_updated_capture_layers,
@@ -62,6 +63,12 @@ _SAVED_MESSAGES = {
     "color": "已更換筆畫顏色並同步剪貼簿",
     "undo": "已復原圖層變更",
 }
+
+# 遮住內容的修改：提醒使用者只有輸出的圖片被遮，配對的文字檔與復原用的原圖仍是完整內容。
+_REDACTING_CHANGES = ("mosaic", "solid", "crop")
+_REDACT_REMINDER = "　注意：.txt 與 .layers 原圖仍有完整內容，請只分享圖片"
+_REMINDER_MS = 6000
+_STATUS_MS = 2200
 
 # 切換工具時在狀態列顯示的操作說明
 _TOOL_HINTS = {
@@ -640,7 +647,7 @@ class HistoryWindow:
             return cached
         box_w, box_h = int(65 * s), int(44 * s)
         try:
-            with Image.open(cap.png_path) as im:
+            with open_png(cap.png_path) as im:
                 orig_size = im.size
                 im = im.convert("RGB")
                 im.thumbnail((box_w, box_h), Image.Resampling.LANCZOS)
@@ -871,6 +878,9 @@ class HistoryWindow:
             base_img, session = load_capture_layers(cap, default_badge_color=self.config.badge_color)
             if not session.items:
                 session.current_scale = self._default_scale
+            if session.skipped_layers:
+                self._flash_status(f"圖層檔損壞，略過 {session.skipped_layers} 個標註；若原本有遮蔽內容，請重新加上",
+                                   is_error=True, duration_ms=_REMINDER_MS)
         except Exception as exc:
             base_img, session = None, AnnotationSession(self._default_scale, self.config.badge_color)
             self._flash_status(f"載入失敗: {exc}", is_error=True)
@@ -1128,9 +1138,15 @@ class HistoryWindow:
         if self._edit.revision != self._saved_revision:
             self._saved_revision = self._edit.revision
             msg = _SAVED_MESSAGES.get(self._edit.last_change, "已更新圖層並同步剪貼簿")
-            self._persist_layers_and_sync_clipboard(msg, sync_clipboard=sync_clipboard)
+            change = self._edit.last_change
+            # 取消裁切也算 crop，這時沒有遮住任何東西，不必提醒。
+            redacted = change in _REDACTING_CHANGES and (change != "crop" or self._session.crop is not None)
+            self._persist_layers_and_sync_clipboard(msg + (_REDACT_REMINDER if redacted else ""),
+                                                    sync_clipboard=sync_clipboard,
+                                                    duration_ms=_REMINDER_MS if redacted else _STATUS_MS)
 
-    def _persist_layers_and_sync_clipboard(self, msg: str = "已更新圖層並同步剪貼簿", *, sync_clipboard: bool = True) -> None:
+    def _persist_layers_and_sync_clipboard(self, msg: str = "已更新圖層並同步剪貼簿", *, sync_clipboard: bool = True,
+                                           duration_ms: int = _STATUS_MS) -> None:
         if self._selected_capture_idx is None or self._base_img is None:
             return
         cap = self.captures[self._selected_capture_idx]
@@ -1147,7 +1163,7 @@ class HistoryWindow:
             return
         copied = copy_image_to_clipboard(final_img)
         if copied:
-            self._flash_status(msg, is_error=False)
+            self._flash_status(msg, is_error=False, duration_ms=duration_ms)
         else:
             logger.warning("更新圖層後寫入剪貼簿失敗 (%s)", cap.stem)
             self._flash_status("圖層已存檔，但剪貼簿忙碌未同步（請點「複製圖片」重試）", is_error=True)
@@ -1475,7 +1491,7 @@ class HistoryWindow:
             if self._base_img is not None:
                 final_img = self._session.render_onto_image(self._base_img)
             else:
-                with Image.open(cap.png_path) as im:
+                with open_png(cap.png_path) as im:
                     final_img = im.convert("RGB")
             if copy_image_to_clipboard(final_img):
                 self._flash_status("已複製圖片到剪貼簿", is_error=False)
@@ -1494,7 +1510,7 @@ class HistoryWindow:
         cap = self.captures[self._selected_capture_idx]
         if self._base_img is not None:
             return self._session.render_onto_image(self._base_img)
-        with Image.open(cap.png_path) as im:
+        with open_png(cap.png_path) as im:
             return im.convert("RGB")
 
     def _pin_selected_image(self) -> PinWindow | None:
@@ -1582,13 +1598,13 @@ class HistoryWindow:
         if self.on_trigger_capture:
             self.on_trigger_capture()
 
-    def _flash_status(self, msg: str, is_error: bool = False) -> None:
+    def _flash_status(self, msg: str, is_error: bool = False, duration_ms: int = _STATUS_MS) -> None:
         self._status_lbl.configure(fg="#F87171" if is_error else "#34D399")
         self._shortcuts.pack_forget()
         self._status_var.set(msg)
         if self._status_timer:
             self.win.after_cancel(self._status_timer)
-        self._status_timer = self.win.after(2200, self._restore_shortcuts)
+        self._status_timer = self.win.after(duration_ms, self._restore_shortcuts)
 
     def _restore_shortcuts(self) -> None:
         self._status_timer = None

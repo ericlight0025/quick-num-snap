@@ -349,6 +349,66 @@ class TestLegacyLayerFiles(unittest.TestCase):
             self.assertEqual(len(load_capture_layers(cap)[1].items), 4)
 
 
+class TestDamagedFiles(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.cap = save_capture_pair(Image.new("RGB", (200, 100), "white"), "", self.dir)
+
+    def load(self, items: object) -> AnnotationSession:
+        layers_json_path_for(self.dir, self.cap.stem).write_text(json.dumps({"items": items}), encoding="utf-8")
+        storage._record_owned(self.cap.png_path)
+        return load_capture_layers(self.cap)[1]
+
+    def test_broken_layers_are_skipped_and_counted(self) -> None:
+        nan, inf = float("nan"), float("inf")
+        session = self.load([
+            {"kind": "badge", "text": "1", "x": 20, "y": 20},
+            {"kind": "badge", "text": "2", "x": nan, "y": 20},
+            {"kind": "badge", "text": "3", "x": "abc", "y": 20},
+            {"kind": "badge", "text": "4", "x": 20, "y": 20, "scale": inf},
+            {"kind": "solid", "points": [[0, 0], [inf, 5]]},
+            {"kind": "mosaic", "points": [[0, 0]]},
+            {"kind": "crop", "points": [[0, 0], [inf, inf]]},
+            {"kind": "future-tool"},
+            "oops",
+        ])
+        self.assertEqual([i.text for i in session.items], ["1"])
+        self.assertEqual(session.skipped_layers, 7)
+        self.assertEqual(self.load({"a": 1}).skipped_layers, 1)
+        self.assertEqual(self.load(5).skipped_layers, 1)
+
+    def test_huge_coordinates_stay_near_the_image(self) -> None:
+        far = [[-60000, -60000], [60000, 60000]]
+        base = Image.new("RGB", (200, 100), "white")
+        for kind in ("pen", "highlighter", "rect", "ellipse", "arrow", "line", "solid", "hlrect", "mosaic"):
+            session = self.load([{"kind": kind, "points": far}])
+            self.assertEqual(session.items[0].points, [(-100.0, -50.0), (300.0, 150.0)], kind)
+            self.assertEqual(session.render_onto_image(base).size, (200, 100))
+        outside = self.load([{"kind": "pen", "points": [[9000, 9000]]}, {"kind": "text", "text": "x" * 5000, "x": 9000}])
+        self.assertEqual(outside.render_onto_image(base).size, (200, 100))
+        self.assertEqual(len(outside.items[1].text), 1000)
+
+    def test_valid_layers_are_not_changed(self) -> None:
+        """中心在圖片角落、和圖片一樣大的方框是正常操作的極限，載入後座標不變。"""
+        ed = new_editor(200, 100)
+        ed.set_tool("solid")
+        ed.press(0, 0)
+        ed.drag_to(200, 100)
+        ed.release()
+        ed.nudge(100, 50)
+        before = ed.session.to_list()
+        self.assertEqual(before[0]["points"], [[100.0, 50.0], [300.0, 150.0]])
+        self.assertEqual(self.load(before).to_list(), before)
+
+    def test_other_formats_named_png_are_rejected(self) -> None:
+        for fmt in ("TIFF", "GIF", "EPS", "BMP"):
+            Image.new("RGB", (20, 20)).save(self.cap.png_path, format=fmt)
+            with self.assertRaises(OSError, msg=fmt), storage.open_png(self.cap.png_path):
+                pass
+
+
 class TestAnnotationTools(unittest.TestCase):
     """矩形框、圓形框、箭頭、文字方塊、馬賽克與裁切（編輯視窗專用工具）的共用邏輯。"""
 

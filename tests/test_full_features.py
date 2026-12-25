@@ -369,6 +369,38 @@ class TestImeOnWindows(UiTestCase):
         ov._cancel()
 
 
+class TestEditorSafety(UiTestCase):
+    def open_editor(self) -> HistoryWindow:
+        win = HistoryWindow(self.root, self.cfg)
+        self.root.update()
+        return win
+
+    def test_redacting_reminds_that_text_and_original_remain(self) -> None:
+        save_capture_pair(Image.new("RGB", (400, 300), "white"), "secret", self.dir)
+        win = self.open_editor()
+        for tool, reminded in (("mosaic", True), ("solid", True), ("crop", True), ("rect", False)):
+            win._edit.set_tool(tool)
+            win._edit.press(20, 20)
+            win._edit.drag_to(200, 150)
+            win._edit.release()
+            win._apply()
+            self.assertEqual(".txt" in win._status_var.get(), reminded, tool)
+        win._edit.set_tool("crop")
+        win._edit.press(20, 20)  # 單點一下取消裁切
+        win._edit.release()
+        win._apply()
+        self.assertIsNone(win._session.crop)
+        self.assertNotIn(".txt", win._status_var.get())
+
+    def test_damaged_layers_do_not_block_the_editor(self) -> None:
+        layers = [{"kind": "badge", "text": "1", "x": float("nan"), "y": 1}, {"kind": "solid", "points": [[0, 0], [60000, 60000]]}]
+        save_capture_pair(Image.new("RGB", (400, 300), "white"), "", self.dir, layers=layers)
+        win = self.open_editor()
+        self.assertIsNotNone(win._base_img)
+        self.assertEqual([i.kind for i in win._session.items], ["solid"])
+        self.assertIn("略過 1 個標註", win._status_var.get())
+
+
 class TestEditorFeatures(UiTestCase):
     def open(self, texts: tuple[str, ...] = ("文字內容",)) -> HistoryWindow:
         for i, t in enumerate(texts):
