@@ -10,11 +10,18 @@ from typing import Literal
 from PIL import Image, ImageDraw, ImageFont
 
 
-AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic"]
-ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip", "eraser"]
+AnnotationKind = Literal["badge", "number", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic",
+                         "solid", "hlrect", "line"]
+ToolMode = Literal["badge", "pen", "highlighter", "rect", "ellipse", "arrow", "text", "mosaic", "crop", "snip",
+                   "solid", "hlrect", "line", "eraser"]
 
 # 以兩個端點（起點、終點）記錄的圖形圖層；與筆畫一樣存在 points，移動時整組平移。
-SHAPE_KINDS = ("rect", "ellipse", "arrow", "mosaic")
+SHAPE_KINDS = ("rect", "ellipse", "arrow", "mosaic", "solid", "hlrect", "line")
+# 有線寬的圖形（邊框、箭頭、線條）與整塊填滿的方框（實心、醒目提示）。
+OUTLINE_KINDS = ("rect", "ellipse", "arrow", "line")
+FILL_KINDS = ("solid", "hlrect")
+# 對齊整數像素的範圍圖層，畫面與輸出的邊界一致。
+PIXEL_BOX_KINDS = ("mosaic",) + FILL_KINDS
 POINT_KINDS = ("pen", "highlighter") + SHAPE_KINDS
 KNOWN_KINDS = ("badge", "number", "text") + POINT_KINDS
 # 裁切範圍以特殊項目存進圖層清單（舊版讀到時因沒有文字會直接略過，不影響舊版開檔）。
@@ -28,6 +35,9 @@ VIVID_TEXT_HEX = "#FF5210"
 PEN_DEFAULT_HEX = "#EF4444"
 HIGHLIGHTER_DEFAULT_HEX = "#FFEB3B"
 DEFAULT_STROKE_COLORS = {"pen": PEN_DEFAULT_HEX, "highlighter": HIGHLIGHTER_DEFAULT_HEX}
+SOLID_DEFAULT_HEX = "#000000"
+HIGHLIGHT_ALPHA = 110  # 半透明約 43%（110/255），底下的深淺色文字都能清晰透出
+_SHAPE_COLORS = {"solid": SOLID_DEFAULT_HEX, "hlrect": HIGHLIGHTER_DEFAULT_HEX}
 
 _FONT_CANDIDATES = [
     r"C:\Windows\Fonts\msjhbd.ttc",   # 微軟正黑體 粗體
@@ -383,8 +393,7 @@ def _render_stroke_sprite_cached(
 
     if is_hl:
         rgb = _parse_hex_color(hex_color or HIGHLIGHTER_DEFAULT_HEX, fallback=(255, 235, 59))
-        # 半透明約 43%（110/255），底下的深淺色文字都能清晰透出
-        alpha_mask = mask.point(lambda v: (v * 110) // 255)
+        alpha_mask = mask.point(lambda v: (v * HIGHLIGHT_ALPHA) // 255)
     else:
         rgb = _parse_hex_color(hex_color or PEN_DEFAULT_HEX, fallback=(239, 68, 68))
         alpha_mask = mask.point(lambda v: (v * 248) // 255)
@@ -401,7 +410,7 @@ def _render_shape_sprite_cached(
     scale_q: float,
     hex_color: str,
 ) -> Image.Image:
-    """2 倍超取樣渲染矩形框、圓形框與箭頭。圖片以兩端點外框中心為中心，四周留白對稱。"""
+    """2 倍超取樣渲染矩形框、圓形框、箭頭與線條。圖片以兩端點外框中心為中心，四周留白對稱。"""
     width = stroke_width_for("pen", scale_q)
     (ax, ay), (bx, by) = rel_points[0], rel_points[-1]
     extra = max(12.0, width * 3.6) * 0.6 if kind == "arrow" else 0.0
@@ -420,7 +429,12 @@ def _render_shape_sprite_cached(
         return cx + px * ss, cy + py * ss
 
     line_w = max(2, int(round(width * ss)))
-    if kind == "arrow":
+    if kind == "line":
+        draw.line([at(ax, ay), at(bx, by)], fill=fill, width=line_w)
+        r = line_w / 2.0
+        for ex, ey in (at(ax, ay), at(bx, by)):
+            draw.ellipse((ex - r, ey - r, ex + r, ey + r), fill=fill)
+    elif kind == "arrow":
         end, tri = _arrow_geometry(ax, ay, bx, by, width)
         draw.line([at(ax, ay), at(*end)], fill=fill, width=line_w)
         r = line_w / 2.0
@@ -437,6 +451,13 @@ def _render_shape_sprite_cached(
     if ss > 1:
         canvas = canvas.resize((out_w, out_h), Image.Resampling.LANCZOS)
     return canvas
+
+
+@lru_cache(maxsize=32)
+def _render_fill_sprite_cached(kind: str, w: int, h: int, hex_color: str) -> Image.Image:
+    """整塊填滿的方框：實心完全不透明，可遮住內容；醒目提示半透明，底下的字仍看得到。"""
+    rgb = _parse_hex_color(hex_color)
+    return Image.new("RGBA", (w, h), (*rgb, HIGHLIGHT_ALPHA if kind == "hlrect" else 255))
 
 
 _MOSAIC_CACHE: dict[tuple, tuple[Image.Image, Image.Image]] = {}
@@ -497,7 +518,11 @@ def get_item_sprite(
     scale_q = round(max(0.4, min(3.5, item.scale)), 2)
     if item.kind == "mosaic":
         return _render_mosaic_sprite(item, base)
-    if item.kind in ("rect", "ellipse", "arrow"):
+    if item.kind in FILL_KINDS:
+        x0, y0, x1, y1 = _bbox(item.points or [(item.x, item.y)])
+        return _render_fill_sprite_cached(item.kind, max(1, round(x1 - x0)), max(1, round(y1 - y0)),
+                                          item.color or _SHAPE_COLORS[item.kind])
+    if item.kind in OUTLINE_KINDS:
         pts = item.points or [(item.x, item.y)]
         rel_pts = tuple((round(px - item.x, 1), round(py - item.y, 1)) for px, py in (pts[0], pts[-1]))
         return _render_shape_sprite_cached(item.kind, rel_pts, scale_q, item.color or SHAPE_DEFAULT_HEX)
@@ -598,7 +623,7 @@ class AnnotationSession:
 
     def add_shape(
         self,
-        kind: Literal["rect", "ellipse", "arrow", "mosaic"],
+        kind: Literal["rect", "ellipse", "arrow", "mosaic", "solid", "hlrect", "line"],
         start: tuple[float, float],
         end: tuple[float, float],
         scale: float | None = None,
@@ -606,7 +631,7 @@ class AnnotationSession:
     ) -> AnnotationItem | None:
         if kind not in SHAPE_KINDS:
             return None
-        if kind == "mosaic":  # 馬賽克對齊整數像素，畫面與輸出取樣位置一致
+        if kind in PIXEL_BOX_KINDS:  # 對齊整數像素，畫面與輸出的範圍一致
             (ax, ay), (bx, by) = start, end
             start = (float(round(min(ax, bx))), float(round(min(ay, by))))
             end = (float(round(max(ax, bx))), float(round(max(ay, by))))
@@ -615,7 +640,7 @@ class AnnotationSession:
             kind=kind,
             scale=scale if scale is not None else self.current_scale,
             points=pts,
-            color=None if kind == "mosaic" else (color or SHAPE_DEFAULT_HEX),
+            color=None if kind == "mosaic" else (color or _SHAPE_COLORS.get(kind, SHAPE_DEFAULT_HEX)),
         )
         item.recompute_center_from_points()
         self.items.append(item)
@@ -653,11 +678,11 @@ class AnnotationSession:
             if idx in skip:
                 continue
             item = self.items[idx]
-            if item.kind in ("rect", "ellipse", "arrow"):
+            if item.kind in OUTLINE_KINDS:
                 pts = item.points or [(item.x, item.y)]
                 tol = stroke_width_for("pen", item.scale) / 2.0 + 5.0
                 (ax, ay), (bx, by) = pts[0], pts[-1]
-                if item.kind == "arrow":
+                if item.kind in ("arrow", "line"):
                     if _point_to_segment_dist(x, y, ax, ay, bx, by) <= tol + 4.0:
                         return idx
                     continue
@@ -710,6 +735,13 @@ class AnnotationSession:
         step = 0.12 * (1 if delta_steps > 0 else -1)
         if target_index is not None and 0 <= target_index < len(self.items):
             target = self.items[target_index]
+            if target.kind in FILL_KINDS and target.points:
+                # 填滿的方框沒有線寬，改成四邊各放大或縮小 2 像素，不影響之後新圖層的粗細。
+                x0, y0, x1, y1 = _bbox(target.points)
+                grow = 2.0 if delta_steps > 0 else -2.0
+                if grow > 0 or min(x1 - x0, y1 - y0) > 8:
+                    target.points = [(x0 - grow, y0 - grow), (x1 + grow, y1 + grow)]
+                return target.scale
             target.scale = round(max(0.4, min(3.0, target.scale + step)), 2)
             self.current_scale = target.scale
             return target.scale
@@ -758,10 +790,10 @@ class AnnotationSession:
                 self.items.append(AnnotationItem.from_dict(raw))
 
     def ordered_indices_for_render(self) -> list[int]:
-        """馬賽克最底層、螢光筆其次（不遮蓋紅筆與序號章文字），其餘依繪製先後疊加。"""
+        """馬賽克最底層、螢光筆與醒目提示方框其次（不遮蓋紅筆與序號章文字），其餘依繪製先後疊加。"""
         mosaic = [i for i, it in enumerate(self.items) if it.kind == "mosaic"]
-        hl = [i for i, it in enumerate(self.items) if it.kind == "highlighter"]
-        fg = [i for i, it in enumerate(self.items) if it.kind not in ("highlighter", "mosaic")]
+        hl = [i for i, it in enumerate(self.items) if it.kind in ("highlighter", "hlrect")]
+        fg = [i for i, it in enumerate(self.items) if it.kind not in ("highlighter", "hlrect", "mosaic")]
         return mosaic + hl + fg
 
     def render_onto_image(self, base_image: Image.Image) -> Image.Image:
