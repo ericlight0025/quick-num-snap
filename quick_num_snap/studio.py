@@ -7,7 +7,9 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageTk
 
-from .annotator import HIGHLIGHTER_DEFAULT_HEX, PEN_DEFAULT_HEX, AnnotationItem, ToolMode, get_item_sprite
+from .annotator import (
+    HIGHLIGHTER_DEFAULT_HEX, PEN_DEFAULT_HEX, VIVID_TEXT_HEX, AnnotationItem, TextStyle, ToolMode, get_item_sprite,
+)
 
 PANEL = "#25252A"
 SURFACE = "#1E1E22"
@@ -273,6 +275,30 @@ def text_area(parent: tk.Misc, scale: float, *, undo: bool = False) -> tk.Text:
     box.pack(fill="both", expand=True)
     scrolling(box)
     return box
+
+
+def text_style_picker(parent: tk.Misc, scale: float, current: TextStyle | None,
+                      on_pick: Callable[[], None]) -> Callable[[], TextStyle | None]:
+    """文字樣式的「簡單／鮮豔」二選一。回傳取得目前選擇的函式。"""
+    chosen = current
+    group = tk.Frame(parent, bg=CANVAS, padx=2, pady=2)
+    group.pack(side="left")
+    buttons: dict[TextStyle | None, tk.Button] = {}
+
+    def pick(style: TextStyle | None) -> None:
+        nonlocal chosen
+        chosen = style
+        for key, btn in buttons.items():
+            btn.configure(bg=SELECT if key == style else CANVAS,
+                          activebackground="#5B4980" if key == style else BUTTON)
+
+    for style, label, color in ((None, "Aa 簡單", TEXT), ("vivid", "Aa 鮮豔", VIVID_TEXT_HEX)):
+        btn = button(group, label, lambda v=style: (pick(v), on_pick()), scale, color=color)
+        btn.configure(font=font(scale, 12, style == "vivid"), activeforeground=color, pady=round(4 * scale))
+        btn.pack(side="left", padx=1)
+        buttons[style] = btn
+    pick(current)
+    return lambda: chosen
 
 
 class SpriteCache:

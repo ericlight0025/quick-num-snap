@@ -13,7 +13,9 @@ from collections import deque
 from dataclasses import dataclass
 import math
 
-from .annotator import DEFAULT_STROKE_COLORS, AnnotationItem, AnnotationSession, ToolMode, normalize_hex_color
+from .annotator import (
+    DEFAULT_STROKE_COLORS, AnnotationItem, AnnotationSession, TextStyle, ToolMode, normalize_hex_color,
+)
 
 UNDO_LIMIT = 50
 STROKE_TOOLS = ("pen", "highlighter")
@@ -308,23 +310,24 @@ class AnnotationEditor:
             self._select_last()
         self._commit(before, self.tool)
 
-    def add_text(self, text: str, x: float, y: float) -> bool:
+    def add_text(self, text: str, x: float, y: float, style: TextStyle | None = None) -> bool:
         """新增文字方塊（文字由視窗的輸入框取得，可輸入中文）。"""
         self.text_request = None
         before = self.session.to_list()
-        if self.session.add_text(text[:MAX_TEXT_LEN], *self._clamp(x, y)) is not None:
+        if self.session.add_text(text[:MAX_TEXT_LEN], *self._clamp(x, y), style=style) is not None:
             self._select_last()
         return self._commit(before, "text")
 
-    def set_text(self, index: int, text: str) -> bool:
-        """修改既有文字方塊；清空文字等同刪除該圖層。"""
+    def set_text(self, index: int, text: str, style: TextStyle | None = None) -> bool:
+        """修改既有文字方塊的內容與樣式；清空文字等同刪除該圖層。"""
         if not (0 <= index < len(self.session.items)) or self.session.items[index].kind != "text":
             return False
         cleaned = " ".join(str(text).split())[:MAX_TEXT_LEN]
         if not cleaned:
             return self.delete(index)
         before = self.session.to_list()
-        self.session.items[index].text = cleaned
+        item = self.session.items[index]
+        item.text, item.style = cleaned, style
         self.selected = index
         return self._commit(before, "text")
 
