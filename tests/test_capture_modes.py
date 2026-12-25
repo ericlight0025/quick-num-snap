@@ -22,9 +22,9 @@ from quick_num_snap.pin_window import PinWindow
 from quick_num_snap.storage import list_recent_captures, load_last_region, save_capture_pair, save_last_region
 
 try:
-    from tests.test_full_features import CTRL, UiTestCase
+    from tests.ui_support import CTRL, UiTestCase
 except ImportError:  # 直接執行 python tests/test_capture_modes.py
-    from test_full_features import CTRL, UiTestCase
+    from ui_support import CTRL, UiTestCase
 
 SCREEN = (-300, -120, 1200, 800)  # 虛擬桌面：副螢幕在主螢幕左上方，原點為負
 
